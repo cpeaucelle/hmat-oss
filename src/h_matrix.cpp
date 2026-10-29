@@ -157,7 +157,6 @@ HMatrix<T>::HMatrix(const ClusterTree* _rows, const ClusterTree* _cols, const hm
   }
   else
   {
-    // L'ajout du mot-clé "static" permet à la variable de survivre à la fin du constructeur
     static hmat_fp_settings_t default_s = DEFAULT_FP_SETTINGS;
     localSettings.FPSettings = &default_s;
   }

@@ -337,7 +337,9 @@ function(opt_flag flag)
         target_compile_options(hmat PRIVATE $<$<NOT:$<CONFIG:Debug>>:${flag}>)
     endif()
 endfunction()
-opt_flag("-ffast-math")
+if(NOT SZ3_FOUND)
+    opt_flag("-ffast-math")
+endif()
 opt_flag("-funsafe-math-optimizations")
 
 # ========================

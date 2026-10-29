@@ -258,6 +258,12 @@ void SZ3compressor<T>::compress(T* data, size_t size, double epsilon)
     std::lock_guard<std::recursive_mutex> lock(_mutex);
 
     this->_size = size;
+    
+    if (this->_compressor != nullptr) {
+        delete this->_compressor; 
+        this->_compressor = nullptr;
+    }
+
     this->_compressor = new composyx::SZ3_compressor<T, SZ3::EB::EB_ABS>(data, size, epsilon);
 }
 

@@ -440,7 +440,7 @@ void RkMatrix<T>::FPcompress(double epsilon, int slice_param, hmat_FPcompress_t 
       if (norm_Al == 0.0) norm_Al = 1.0;
       if (norm_Bl == 0.0) norm_Bl = 1.0;
 
-      double num = 1.732 * epsilon * norm_M;
+      double num = sqrt(2) * epsilon * norm_M;
       double common_denom = 2.0 * sqrt(k);
 
       // Computing distincts deltas for A and B

@@ -543,6 +543,9 @@ void HMatrix<T>::profile(HMatProfile & result)
       return;
   }
 
+  bool isOnDiagonal = rows() == cols();
+
+
   size_t size = c*r;
 
   if (this->isLeaf()) {
@@ -559,6 +562,23 @@ void HMatrix<T>::profile(HMatProfile & result)
 
       result.full_decomp_nb[size].push_back(fpProfile_.nbDecompressions);
        
+      if(isOnDiagonal)
+      {
+        result.diag_full_leaves[this->depth] +=1;
+
+        result.diag_full_ratios[this->depth].push_back(fpProfile_.lastRatio);
+
+        result.diag_full_overheads[this->depth].push_back(fpProfile_.compressionTimeTotal + fpProfile_.decompressionTimeTotal);
+      }
+      else
+      {
+        result.non_diag_full_leaves[this->depth] +=1;
+
+        result.non_diag_full_ratios[this->depth].push_back(fpProfile_.lastRatio);
+
+        result.non_diag_full_overheads[this->depth].push_back(fpProfile_.compressionTimeTotal + fpProfile_.decompressionTimeTotal);
+      }
+
     } else {
       //printf("Rk Bloc of size %ld and rank %d\n", size, rk()->rank());
       result.n_rk_blocs[rk()->rank()][size] +=1;
@@ -573,8 +593,35 @@ void HMatrix<T>::profile(HMatProfile & result)
 
       result.rk_decomp_nb[rk()->rank()][size].push_back(fpProfile_.nbDecompressions);
      
+
+      if(isOnDiagonal)
+      {
+        result.diag_rk_leaves[this->depth] +=1;
+
+        result.diag_rk_ratios[this->depth].push_back(fpProfile_.lastRatio);
+        
+        result.diag_rk_overheads[this->depth].push_back(fpProfile_.compressionTimeTotal + fpProfile_.decompressionTimeTotal);
+      }
+      else
+      {
+        result.non_diag_rk_leaves[this->depth] +=1;
+
+        result.non_diag_rk_ratios[this->depth].push_back(fpProfile_.lastRatio);
+
+        result.non_diag_rk_overheads[this->depth].push_back(fpProfile_.compressionTimeTotal + fpProfile_.decompressionTimeTotal);
+      }
     }
   } else {
+
+    if(isOnDiagonal)
+    {
+      result.diag_nodes[this->depth] +=1;
+    }
+    else
+    {
+      result.non_diag_nodes[this->depth] +=1;
+    }
+
     for (int i = 0; i < nrChildRow(); i++) {
       for(int j = 0; j < nrChildCol(); j++) {
 	      if(get(i,j)) {

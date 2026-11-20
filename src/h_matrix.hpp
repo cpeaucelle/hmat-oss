@@ -131,9 +131,53 @@ struct HMatProfile
   //Number of compressions of full blocs of size 'size' and rank 'rank'
   std::map<size_t, std::map<size_t, std::vector<int>>> rk_decomp_nb;
 
+  //Number of non diag nodes at each depth of the tree
+  std::map<size_t, int> non_diag_nodes;
+
+  //Number of non diag Rk Leaves at each depth of the tree
+  std::map<size_t, int> non_diag_rk_leaves;
+
+  //Number of non diag Full Leaves at each depth of the tree
+  std::map<size_t, int> non_diag_full_leaves;
+
+  //Number of diag nodes at each depth of the tree
+  std::map<size_t, int> diag_nodes;
+
+  //Number of diag Rk Leaves at each depth of the tree
+  std::map<size_t, int> diag_rk_leaves;
+
+  //Number of diag Full Leaves at each depth of the tree
+  std::map<size_t, int> diag_full_leaves;
+
+
+  //Compression ratios of non diag rk leaves
+  std::map<size_t, std::vector<float>> non_diag_rk_ratios;
+
+  //Compression ratios of non diag full leaves
+  std::map<size_t, std::vector<float>> non_diag_full_ratios;
+
+  //Compression ratios of diag rk leaves
+  std::map<size_t, std::vector<float>> diag_rk_ratios;
+
+  //Compression ratios of diag full leaves
+  std::map<size_t, std::vector<float>> diag_full_ratios;
+
+
+  //Time overheads of non diag rk leaves
+  std::map<size_t, std::vector<float>> non_diag_rk_overheads;
+
+  //Time overheads of non diag full leaves
+  std::map<size_t, std::vector<float>> non_diag_full_overheads;
+
+  //Time overheads of diag rk leaves
+  std::map<size_t, std::vector<float>> diag_rk_overheads;
+
+  //Time overheads of diag full leaves
+  std::map<size_t, std::vector<float>> diag_full_overheads;
+
   /**
-   * Enregistre la structure dans un fichier JSON.
-   * @param filename Le chemin du fichier (défaut: "profile.json")
+   * Dump FP compression related infographics into a JSON file.
+   * @param prefix File name prefix (default: "profile")
    */
   void dump(const std::string& prefix = "profile") const {
     const std::string filename = prefix + ".json";
@@ -170,6 +214,44 @@ struct HMatProfile
         out << "}" << std::endl;
         out.close();
     }
+
+  /**
+   * Dump depth-related infographics into a JSON file.
+   * @param prefix File name prefix (default: "profile_depth")
+   */
+  void dump_depth(const std::string& prefix = "profile_depth") const {
+    const std::string filename = prefix + ".json";
+        std::ofstream out(filename.c_str());
+        if (!out.is_open()) {
+            std::cerr << "Error: Could not open " << filename << " for writing." << std::endl;
+            return;
+        }
+
+        out << "{" << std::endl;
+
+        dump_map_generic(out, "non_diag_nodes", non_diag_nodes, false);
+        dump_map_generic(out, "diag_nodes", diag_nodes, false);
+        dump_map_generic(out, "non_diag_rk_leaves", non_diag_rk_leaves, false);
+        dump_map_generic(out, "diag_rk_leaves", diag_rk_leaves, false);
+        dump_map_generic(out, "non_diag_full_leaves", non_diag_full_leaves, false);
+        dump_map_generic(out, "diag_full_leaves", diag_full_leaves, false);
+
+
+        dump_map_generic(out, "non_diag_rk_ratios", non_diag_rk_ratios, false);
+        dump_map_generic(out, "non_diag_full_ratios", non_diag_full_ratios, false);
+        dump_map_generic(out, "diag_rk_ratios", diag_rk_ratios, false);
+        dump_map_generic(out, "diag_full_ratios", diag_full_ratios, false);
+
+        dump_map_generic(out, "non_diag_rk_overheads", non_diag_rk_overheads, false);
+        dump_map_generic(out, "non_diag_full_overheads", non_diag_full_overheads, false);
+        dump_map_generic(out, "diag_rk_overheads", diag_rk_overheads, false);
+        dump_map_generic(out, "diag_full_overheads", diag_full_overheads, true);
+
+        out << "}" << std::endl;
+        out.close();
+    }
+
+    
 
 private:
     // --- Helpers inspirés de dump_points/dump_mapping ---
@@ -318,11 +400,11 @@ template<typename T> class HMatrix : public Tree<HMatrix<T> >, public RecursionM
   /// approximate rank of the block, or: UNINITIALIZED_BLOCK=-3 for an uninitialized matrix
   int approximateRank_;
 
-  ///FP Compression Info
 public:
+  ///FP Compression Info
   mutable FPCompressionProfile fpProfile_;
-  /// Position relative to the L1 cut
 private:
+  /// Position relative to the L1 cut
   L1Position L1position;
 
   void uncompatibleGemm(char transA, char transB, T alpha, const HMatrix<T>* a, const HMatrix<T>*b);

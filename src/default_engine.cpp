@@ -282,6 +282,8 @@ void DefaultEngine<T>::dump_profile(const std::string& prefix) const
   this->hmat->profile(profile);
 
   profile.dump(prefix);
+
+  profile.dump_depth("depth_profile");
 }
 
 template <typename T> void DefaultEngine<T>::ratio(hmat_FPCompressionRatio_t &r) const

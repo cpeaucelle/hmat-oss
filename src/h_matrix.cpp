@@ -1860,6 +1860,10 @@ void HMatrix<T>::FPratio(hmat_FPCompressionRatio_t &result)
 template <typename T>
 void HMatrix<T>::FPcompress() const
 {
+  if(!isFPCompressible_)
+  {
+    return;
+  }
 
   if(!localSettings.FPSettings){
     return;
@@ -2094,6 +2098,17 @@ void HMatrix<T>::SetFPCompressionSettings(hmat_fp_settings_t* settings){
         get(i,j)->SetFPCompressionSettings(settings);
       }
     }
+  }
+}
+
+template <typename T>
+void HMatrix<T>::setFPCompressible(bool c)
+{
+  isFPCompressible_ = c;
+  if (!this->isLeaf()) {
+      for (int i = 0; i < this->nrChild(); ++i) {
+          if (this->getChild(i)) this->getChild(i)->setFPCompressible(c);
+      }
   }
 }
 

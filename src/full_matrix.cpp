@@ -120,6 +120,10 @@ template<typename T> FullMatrix<T>::~FullMatrix() {
   if (diagonal) {
     delete diagonal;
   }
+  if (_compressor) {
+    delete _compressor;
+    _compressor = nullptr;
+  }
 }
 
 template<typename T> void FullMatrix<T>::clear() {

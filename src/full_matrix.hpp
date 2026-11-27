@@ -138,6 +138,7 @@ struct FPSimpleCompressor{
       newComp->compressionRatio = compressionRatio;
       newComp->compressionTime = compressionTime;
       newComp->decompressionTime = decompressionTime;
+      delete newComp->compressor;
       newComp->compressor = compressor->copy();
       return newComp;
     }

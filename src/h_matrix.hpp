@@ -400,6 +400,9 @@ template<typename T> class HMatrix : public Tree<HMatrix<T> >, public RecursionM
   /// approximate rank of the block, or: UNINITIALIZED_BLOCK=-3 for an uninitialized matrix
   int approximateRank_;
 
+  /// Flag indicating if e matrix should be FP compressed or not (used for matrices generated on-the-fly by StarPU after canExplodeRk())
+  bool isFPCompressible_ = true;
+
 public:
   ///FP Compression Info
   mutable FPCompressionProfile fpProfile_;
@@ -1042,6 +1045,13 @@ public:
    * Set the FP compression settings of the HMatrix.
    */
   void SetFPCompressionSettings(hmat_fp_settings_t* settings);
+
+  bool isFPCompressible() const { return isFPCompressible_; }
+
+  /**
+   * setFPCompressible(false) will tag this matrix as not eligible for FP compression
+   */
+  void setFPCompressible(bool c);
 
   /**
    * Tag a not leaf block as assembled.

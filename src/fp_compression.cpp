@@ -68,14 +68,25 @@ void Defaultcompressor<T>::compress(T* data, size_t size, double epsilon)
     constexpr double float_unit_roundoff = std::numeric_limits<float>::epsilon(); // ~1.19e-7
     constexpr double half_unit_roundoff  = 9.77e-4;
 
-    //Computing the max absolute value
+    // Computing the max absolute value (without sqrt inside the loop for complex)
     double max_abs = 0.0;
-    
-    for (size_t i = 0; i < size; ++i) {
-        // std::abs fonctionne nativement pour float, double, ET std::complex
-        double current_abs = std::abs(data[i]); 
-        if (current_abs > max_abs) {
-            max_abs = current_abs;
+    if constexpr (std::is_same_v<T, std::complex<double>> || std::is_same_v<T, std::complex<float>>) {
+        double max_norm_sq = 0.0;
+        for (size_t i = 0; i < size; ++i) {
+            double r  = static_cast<double>(data[i].real());
+            double im = static_cast<double>(data[i].imag());
+            double n2 = r * r + im * im;
+            if (n2 > max_norm_sq) {
+                max_norm_sq = n2;
+            }
+        }
+        max_abs = std::sqrt(max_norm_sq);
+    } else {
+        for (size_t i = 0; i < size; ++i) {
+            double current_abs = std::abs(static_cast<double>(data[i]));
+            if (current_abs > max_abs) {
+                max_abs = current_abs;
+            }
         }
     }
     

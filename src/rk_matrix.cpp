@@ -108,6 +108,10 @@ template<typename T> RkMatrix<T>::RkMatrix(ScalarArray<T>* _a, const IndexSet* _
 
 template<typename T> RkMatrix<T>::~RkMatrix() {
   clear();
+  if (_compressors) {
+    delete _compressors;
+    _compressors = nullptr;
+  }
 }
 
 
@@ -295,6 +299,23 @@ ScalarArray<T> *truncatedAB(ScalarArray<T> *ab, const IndexSet *indexSet,
   return newAB;
 }
 
+//helper functions for computing norms in FPCompress
+inline double absSqr(float x) {
+  double d = static_cast<double>(x);
+  return d * d;
+}
+inline double absSqr(double x) {
+  return x * x;
+}
+inline double absSqr(const std::complex<float>& z) {
+  double re = static_cast<double>(z.real());
+  double im = static_cast<double>(z.imag());
+  return re * re + im * im;
+}
+inline double absSqr(const std::complex<double>& z) {
+  return z.real() * z.real() + z.imag() * z.imag();
+}
+
 template <typename T>
 void RkMatrix<T>::FPcompress(double epsilon, int slice_param, hmat_FPcompress_t method, Vector<typename Types<T>::real> *Sigma)
 {
@@ -315,10 +336,10 @@ void RkMatrix<T>::FPcompress(double epsilon, int slice_param, hmat_FPcompress_t 
 
   auto start = std::chrono::high_resolution_clock::now();
 
-  std::vector<double> norms_A(k);
-  std::vector<double> norms_B(k);
+  std::vector<double> norms_A_sq(k);
+  std::vector<double> norms_B_sq(k);
 
-  double norm_M = 0.0;
+  double norm_M_sq = 0.0;
 
   if(Sigma)
   {
@@ -328,23 +349,30 @@ void RkMatrix<T>::FPcompress(double epsilon, int slice_param, hmat_FPcompress_t 
     //If Singular values are already known, norm_A and norm_B are set with sigma (assuming a and b are balanced)
     for(int i = 0; i < k; i++)
     {
-      norms_A[i] = sqrt((*Sigma)[i]);
-      norms_B[i] = sqrt((*Sigma)[i]);
-      norm_M += norms_A[i] * norms_A[i] * norms_B[i] * norms_B[i];
+      double s = static_cast<double>((*Sigma)[i]);
+      norms_A_sq[i] = s;
+      norms_B_sq[i] = s;
+      norm_M_sq += s * s;
     }
     
   }
   else
   {
-
     for(int i = 0; i < k; i++)
     {
-      norms_A[i] = (a->colsSubset(i,1)).norm();
-      norms_B[i] = (b->colsSubset(i,1)).norm();
-      norm_M += norms_A[i] * norms_A[i] * norms_B[i] * norms_B[i];
+      const T* colA = &a->get(0, i);
+      const T* colB = &b->get(0, i);
+      double sqA = 0.0;
+      double sqB = 0.0;
+      for (int r = 0; r < m; r++) sqA += absSqr(colA[r]);
+      for (int r = 0; r < n; r++) sqB += absSqr(colB[r]);
+
+      norms_A_sq[i] = sqA;
+      norms_B_sq[i] = sqB;
+      norm_M_sq += sqA * sqB;
     }
   }
-  norm_M = sqrt(norm_M);
+  double norm_M = std::sqrt(norm_M_sq);
 
   int nb_slices = 0;
   std::vector<int> slice_widths(k); //maximum number of slices is k
@@ -374,26 +402,26 @@ void RkMatrix<T>::FPcompress(double epsilon, int slice_param, hmat_FPcompress_t 
   }
   else
   {
-    double tau = 3.0;
+    const double tau_sq = 10.0;
     int p = 0;
-    double max = norms_A[0] * norms_B[0];
-    double min = max;
+    double max_sq = norms_A_sq[0] * norms_B_sq[0];
+    double min_sq = max_sq;
     int width = 0;
 
     for(int i = 0; i < k; i++)
     {
-      double ei = norms_A[i] * norms_B[i];
-      max = std::max(ei, max);
-      min = std::max(std::min(ei, min), 1e-300);
+      double ei_sq = norms_A_sq[i] * norms_B_sq[i];
+      max_sq = std::max(ei_sq, max_sq);
+      min_sq = std::max(std::min(ei_sq, min_sq), 1e-300);
 
-      if(max/min > tau)
+      if(max_sq/min_sq > tau_sq)
       {
         //Slice here
         slice_widths[p] = width;
         p++;
         width = 1;
-        max = ei;
-        min = std::max(ei, 1e-300);
+        max_sq = ei_sq;
+        min_sq = std::max(ei_sq, 1e-300);
       }
       else
       {
@@ -410,11 +438,14 @@ void RkMatrix<T>::FPcompress(double epsilon, int slice_param, hmat_FPcompress_t 
   _compressors->n_rows_B = n;
   _compressors->n_cols = k;
 
-  size_t size = (a->rows*a->cols)+(b->rows*b->cols);
-  size_t size_c = 0; 
+  size_t size = static_cast<size_t>(m) * k + static_cast<size_t>(n) * k;
+  double size_c = 0.0;
 
   int kp = 0; //first index of current slice
   
+  const double base_delta = (std::sqrt(2.0) * epsilon * norm_M) / (2.0 * std::sqrt(static_cast<double>(k)));
+  const double coeff_delta_A = base_delta / std::sqrt(static_cast<double>(m));
+  const double coeff_delta_B = base_delta / std::sqrt(static_cast<double>(n));
 
   for(int p = 0; p < nb_slices; p++)
   {
@@ -426,51 +457,57 @@ void RkMatrix<T>::FPcompress(double epsilon, int slice_param, hmat_FPcompress_t 
       size_t size_a = m * kpOffset;
       size_t size_b = n * kpOffset;
 
-      double norm_Al = 0;
-      double norm_Bl = 0;
+      double norm_Al_sq = 0;
+      double norm_Bl_sq = 0;
       for (int i = kp; i < kp + kpOffset; i++)
       {
-        norm_Al += norms_A[i] * norms_A[i];
-        norm_Bl += norms_B[i] * norms_B[i];
+        norm_Al_sq += norms_A_sq[i];
+        norm_Bl_sq += norms_B_sq[i];
       }
-      norm_Al = std::sqrt(norm_Al);
-      norm_Bl = std::sqrt(norm_Bl);
+      double norm_Al = std::sqrt(norm_Al_sq);
+      double norm_Bl = std::sqrt(norm_Bl_sq);
 
       //Safety net
       if (norm_Al == 0.0) norm_Al = 1.0;
       if (norm_Bl == 0.0) norm_Bl = 1.0;
 
-      double num = sqrt(2) * epsilon * norm_M;
-      double common_denom = 2.0 * sqrt(k);
-
       // Computing distincts deltas for A and B
-      double delta_A = num / (common_denom * sqrt(m) * norm_Bl);
-      double delta_B = num / (common_denom * sqrt(n) * norm_Al);
+      double delta_A = coeff_delta_A/norm_Bl;
+      double delta_B = coeff_delta_B/norm_Al;
       
       _compressors->cols[p] = kpOffset;
 
       {
         ScalarArray<T> a_p = a->colsSubset(kp, kpOffset);
         _compressors->compressors_A[p]->compress(a_p.ptr(), size_a, delta_A);     
-        size_c += size_a / _compressors->compressors_A[p]->get_ratio();
+        double ratio_A = _compressors->compressors_A[p]->get_ratio();
+        size_c += (ratio_A > 0.0) ? (static_cast<double>(size_a) / ratio_A) : static_cast<double>(size_a);
       }
       
 
 
       {
         ScalarArray<T> b_p = b->colsSubset(kp, kpOffset);
-        _compressors->compressors_B[p]->compress(b_p.ptr(), size_b, delta_B);   
-        size_c += size_b / _compressors->compressors_B[p]->get_ratio();
+        _compressors->compressors_B[p]->compress(b_p.ptr(), size_b, delta_B);    
+        double ratio_B = _compressors->compressors_A[p]->get_ratio();
+        size_c += (ratio_B > 0.0) ? (static_cast<double>(size_b) / ratio_B) : static_cast<double>(size_b);
       }
 
       kp += kpOffset;
+  }
+
+  if(size <= 0.0 || size_c >= 0.95 * static_cast<double>(size)) //COmpression not good enough to be worth keeping it.
+  {
+    delete _compressors;
+    _compressors = nullptr;
+    return;
   }
   
   a->freeMemory(); //The memory for the panels a and b is freed.
   b->freeMemory();
   
 
-  _compressors->compressionRatio = (double)size/(double)size_c;
+  _compressors->compressionRatio = static_cast<double>(size)/size_c;
 
   auto end = std::chrono::high_resolution_clock::now();
   _compressors->compressionTime = std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();
@@ -532,7 +569,7 @@ RkMatrix<T> *RkMatrix<T>::FPdecompressCopy(RkMatrix<T> *result) const
 {
   if(result == nullptr)
   {
-    result = new RkMatrix<T>(nullptr, new IndexSet(*this->rows), nullptr, new IndexSet(*this->cols));
+    result = new RkMatrix<T>(nullptr, this->rows, nullptr,this->cols);
   }
 
 
@@ -669,8 +706,6 @@ void RkMatrix<T>::truncate(double epsilon, int initialPivotA, int initialPivotB)
 
     // truncated SVD of Ra Rb^t (allows failure)
     ScalarArray<T> *u = NULL, *v = NULL;
-
-    Vector<typename Types<T>::real> *sigma = new Vector<typename Types<T>::real>(p);
     int newK;
     // context block to release ra, rb, and r ASAP
     {
@@ -684,8 +719,7 @@ void RkMatrix<T>::truncate(double epsilon, int initialPivotA, int initialPivotB)
         ScalarArray<T> r(rank(), rank());
         r.gemm('N', 'T', 1, &ra, &rb, 0);
         // truncated SVD of Ra Rb^t (allows failure)
-
-        newK = r.truncatedSvdDecomposition(&u, &v, epsilon, true, sigma); // TODO use something else than SVD ?
+        newK = r.truncatedSvdDecomposition(&u, &v, epsilon, true, nullptr); // TODO use something else than SVD ?
     }
     if (newK == 0)
     {
@@ -701,9 +735,6 @@ void RkMatrix<T>::truncate(double epsilon, int initialPivotA, int initialPivotB)
     ScalarArray<T> *newB = truncatedAB(b, cols, newK, v, useInitPivot, initialPivotB);
     delete b;
     b = newB;
-
-      
-delete sigma;
 }
 
 template<typename T> 
@@ -876,6 +907,7 @@ template<typename T> void RkMatrix<T>::swap(RkMatrix<T>& other)
   assert(*cols == *other.cols);
   std::swap(a, other.a);
   std::swap(b, other.b);
+  std::swap(_compressors, other._compressors);
 }
 
 template<typename T> void RkMatrix<T>::axpy(double epsilon, T alpha, const FullMatrix<T>* mat) {
@@ -1472,8 +1504,12 @@ void RkMatrix<T>::multiplyWithDiagOrDiagInv(const HMatrix<T> * d, bool inverse, 
 template<typename T> void RkMatrix<T>::gemmRk(double epsilon, char transHA, char transHB,
                                               T alpha, const HMatrix<T>* ha, const HMatrix<T>* hb) {
   DECLARE_CONTEXT;
-  ha->FPdecompressL1();
-  hb->FPdecompressL1();                                            
+  bool recompressA = (ha->GetL1Position() == kOnL1) && ha->isFPcompressed();
+  if (recompressA) ha->FPdecompressL1();
+
+  bool recompressB = (hb->GetL1Position() == kOnL1) && hb->isFPcompressed();
+  if (recompressB) hb->FPdecompressL1();
+
   if (!ha->isLeaf() && !hb->isLeaf()) {
     // Recursion case
     int nbRows = transHA == 'N' ? ha->nrChildRow() : ha->nrChildCol() ; /* Row blocks of the product */
@@ -1482,13 +1518,18 @@ template<typename T> void RkMatrix<T>::gemmRk(double epsilon, char transHA, char
     int nSubRks = nbRows * nbCols;
     std::vector<RkMatrix<T>*> subRks(nSubRks, nullptr);
     for (int i = 0; i < nbRows; i++) {
-      for (int j = 0; j < nbCols; j++) {
-        int p = i + j * nbRows;
-        for (int k = 0; k < nbCom; k++) {
+      for (int k = 0; k < nbCom; k++) { // k and j loops interverted to keep a_ik FP uncompressed as long as possible without intermediate recompression/decompression
+        HMatrix<T>* a_ik = transHA == 'N' ? ha->get(i, k) : ha->get(k, i);
+        if(!a_ik) continue;
+
+        bool recompress_aik = (a_ik->GetL1Position() == kOnL1) && a_ik->isFPcompressed();
+        if (recompress_aik) a_ik->FPdecompressL1();
+
+        for (int j = 0; j < nbCols; j++) {
+          int p = i + j * nbRows;
           // C_ij = A_ik * B_kj
-          HMatrix<T>* a_ik = transHA == 'N' ? ha->get(i, k) : ha->get(k, i);
           HMatrix<T>* b_kj = transHB == 'N' ? hb->get(k, j) : hb->get(j, k);
-          if (a_ik && b_kj) {
+          if (b_kj) {
             if (subRks[p] == nullptr) {
               const IndexSet* subRows = transHA == 'N' ? a_ik->rows() : a_ik->cols();
               const IndexSet* subCols = transHB == 'N' ? b_kj->cols() : b_kj->rows();
@@ -1496,8 +1537,9 @@ template<typename T> void RkMatrix<T>::gemmRk(double epsilon, char transHA, char
             }
             subRks[p]->gemmRk(epsilon, transHA, transHB, alpha, a_ik, b_kj);
           }
-        } // k loop
-      } // j loop
+        } // j loop
+        if(recompress_aik) a_ik->FPcompressL1();
+      } // k loop
     } // i loop
     // Reconstruction of C by adding the parts
     // This test is not needed, it is there only to workaround bogus warning from GCC 12:
@@ -1534,14 +1576,19 @@ template<typename T> void RkMatrix<T>::gemmRk(double epsilon, char transHA, char
       delete rk;
     }
   }
-  ha->FPcompressL1();
-  hb->FPcompressL1();   
+  if (recompressA) ha->FPcompressL1();
+  if (recompressB) hb->FPcompressL1();   
 }
 
 template<typename T> void RkMatrix<T>::copy(const RkMatrix<T>* o) {
-  assert(!isFPcompressed() && "ERROR : Trying to copy a compressed RkMatrix. Use HMatrix::copy() to ensure prior decompression.");
+  assert(!o->isFPcompressed() && "ERROR : Trying to copy a compressed RkMatrix. Use HMatrix::copy() to ensure prior decompression.");
   delete a;
   delete b;
+  if(_compressors)
+  {
+    delete _compressors;
+    _compressors = nullptr;
+  }
   rows = o->rows;
   cols = o->cols;
   a = (o->a ? o->a->copy() : NULL);

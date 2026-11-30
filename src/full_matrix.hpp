@@ -127,22 +127,33 @@ struct FPSimpleCompressor{
     double compressionTime;
     double decompressionTime;
 
-    FPSimpleCompressor(hmat_FPcompress_t method = hmat_FPcompress_t::DEFAULT_COMPRESSOR);
+    FPSimpleCompressor(hmat_FPcompress_t method = hmat_FPcompress_t::DEFAULT_COMPRESSOR, int rows = 0, int cols = 0) : 
+      n_rows(rows), n_cols(cols), compressor(initCompressor<T>(method)), compressionRatio(1.0), compressionTime(0.0), decompressionTime(0.0) {}
 
-    ~FPSimpleCompressor();
-
-    FPSimpleCompressor* copy() {
-      FPSimpleCompressor* newComp = new FPSimpleCompressor();
-      newComp->n_rows = n_rows;
-      newComp->n_cols = n_cols;
-      newComp->compressionRatio = compressionRatio;
-      newComp->compressionTime = compressionTime;
-      newComp->decompressionTime = decompressionTime;
-      delete newComp->compressor;
-      newComp->compressor = compressor->copy();
-      return newComp;
+    ~FPSimpleCompressor()
+    {
+      delete compressor;
+      compressor = nullptr;
     }
 
+    FPSimpleCompressor(const FPSimpleCompressor&) = delete;
+    FPSimpleCompressor& operator=(const FPSimpleCompressor&) = delete;
+
+    FPSimpleCompressor* copy() const {
+      return new FPSimpleCompressor(
+        compressor ? compressor->copy() : nullptr,
+        n_rows, n_cols, compressionRatio, compressionTime, decompressionTime);
+    }
+
+private:
+    FPSimpleCompressor(FPCompressorInterface<T>* comp, int rows, int cols,
+                       double ratio, double cTime, double dTime)
+      : n_rows(rows),
+        n_cols(cols),
+        compressor(comp),
+        compressionRatio(ratio),
+        compressionTime(cTime),
+        decompressionTime(dTime) {}
 };
 
   /*! \brief Templated dense Matrix type.
@@ -214,12 +225,14 @@ public:
   }
 
   int rows() const {
-    assert(data.rows==this->rows_->size());
-    return data.rows;
+    int r = _compressor ? _compressor->n_rows : data.rows;
+    assert(r==this->rows_->size());
+    return r;
   }
   int cols() const {
-    assert(data.cols==this->cols_->size());
-    return data.cols;
+    int c = _compressor ? _compressor->n_cols : data.cols;
+    assert(c==this->cols_->size());
+    return c;
   }
 
   /** This <- 0.
@@ -385,7 +398,9 @@ public:
   FullMatrix<T>* FPdecompressCopy(FullMatrix<T>* result = NULL) const;
 
   /** Return True iff the full matrix is FP compressed */
-  bool isFPcompressed() const;
+  bool isFPcompressed() const {
+    return _compressor != nullptr;
+}
 
   size_t memorySize() const; //TODO not used
 

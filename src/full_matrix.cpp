@@ -62,24 +62,6 @@
 
 namespace hmat {
 
-template <typename T>
-inline FPSimpleCompressor<T>::FPSimpleCompressor(hmat_FPcompress_t method)
-{
-  compressor = initCompressor<T>(method);
-  compressionRatio = 1;
-  compressionTime = 0;
-  decompressionTime = 0;
-}
-
-template <typename T>
-FPSimpleCompressor<T>::~FPSimpleCompressor()
-{
-  if(compressor)
-    {
-        delete compressor;
-        compressor = nullptr;
-    }
-}
 
 /** FullMatrix */
 
@@ -127,6 +109,12 @@ template<typename T> FullMatrix<T>::~FullMatrix() {
 }
 
 template<typename T> void FullMatrix<T>::clear() {
+  if(_compressor) {
+    int n_cols = _compressor->n_cols;
+    delete _compressor;
+    _compressor = nullptr;
+    data.resize(n_cols);
+  }
   data.clear();
   if (diagonal)
     diagonal->clear();
@@ -143,6 +131,7 @@ template<typename T> void FullMatrix<T>::scale(T alpha) {
 }
 
 template<typename T> void FullMatrix<T>::transpose() {
+  assert(!isFPcompressed() && "ERROR : Trying to transpose a FPcompressed FullMatrix.");
   data.transpose();
   std::swap(rows_, cols_);
   // std::swap(triUpper_, triLower_) won't work because you can't swap bitfields
@@ -158,20 +147,48 @@ template<typename T> void FullMatrix<T>::transpose() {
 template<typename T> FullMatrix<T>* FullMatrix<T>::copy(FullMatrix<T>* result) const {
   assert(!isFPcompressed() && "ERROR : Trying to copy a compressed FullMatrix. Use HMatrix::copy() to ensure prior decompression.");
 
-  if(result == NULL)
+  if(this == result)
+    return result;
+
+  if(result == nullptr)
+  {
     result = new FullMatrix<T>(rows_, cols_, false);
+  }
+  else
+  {
+    if (result->_compressor)
+    {
+      delete result->_compressor;
+      result->_compressor = nullptr;
+    }
+    result->rows_ = rows_;
+    result->cols_ = cols_;
+  }
 
   data.copy(&result->data);
-  //result->_compressor = (_compressor ? _compressor->copy() : NULL);
 
   if (diagonal) {
     if(!result->diagonal)
       result->diagonal = new Vector<T>(rows());
     diagonal->copy(result->diagonal);
   }
+  else if (result->diagonal)
+  {
+    delete result->diagonal;
+    result-> diagonal = nullptr;
+  }
 
-  result->rows_ = new IndexSet(rows_->offset(), rows_->size());
-  result->cols_ = new IndexSet(cols_->offset(), cols_->size());
+  if (pivots) {
+    if (result->pivots)
+      free(result->pivots);
+    result->pivots = static_cast<int*>(malloc(static_cast<size_t>(rows()) * sizeof(int)));
+    HMAT_ASSERT(result->pivots);
+    memcpy(result->pivots, pivots, static_cast<size_t>(rows()) * sizeof(int));
+  } else if (result->pivots) {
+    free(result->pivots);
+    result->pivots = nullptr;
+  }
+
   result->triLower_ = triLower_;
   result->triUpper_ = triUpper_;
   return result;
@@ -367,21 +384,38 @@ void FullMatrix<T>::FPcompress(double epsilon, hmat_FPcompress_t method)
   {
     return;
   }
+
+  if(data.rows == 0 || data.cols == 0)
+  {
+    return;
+  }
+  assert(data.lda == data.rows && "ERROR : Trying to FPcompress a non-contiguous FullMatrix subset (lda != rows).");
+
   auto start = std::chrono::high_resolution_clock::now();
+  
+  size_t sizeD = static_cast<size_t>(data.rows) * static_cast<size_t>(data.cols);
+  double normD = data.norm();
+
+  // Factor 0.1 balances the relative forward error contribution of near-field/diagonal
+  // dense blocks against far-field Rk blocks (empirically 6x-10x more sensitive with ZFP).
+  double delta = (normD > 0.0) ? (0.1*epsilon * normD /sqrt(static_cast<double>(sizeD)) ) : 1.0;
 
   _compressor = new FPSimpleCompressor<T>(method);
-
   _compressor->n_rows = data.rows;
   _compressor->n_cols = data.cols;
 
-  double normD = data.norm();
-  size_t sizeD = data.rows * data.cols;
-
-  double delta = 0.1*epsilon * normD /sqrt((double)sizeD);
 
   _compressor->compressor->compress(data.ptr(), sizeD, delta);
-  _compressor->compressionRatio = _compressor->compressor->get_ratio();
+  double ratio = _compressor->compressor->get_ratio();
 
+  if(ratio < 1.05)
+  {
+    delete _compressor;
+    _compressor = nullptr;
+    return;
+  }
+
+  _compressor->compressionRatio = ratio;
   data.freeMemory();
 
   auto end = std::chrono::high_resolution_clock::now();
@@ -398,14 +432,16 @@ float FullMatrix<T>::FPdecompress()
   }
   if(!(_compressor->compressor))
   {
+    delete _compressor;
+    _compressor = nullptr;
     return 0;
   }
 
   auto start = std::chrono::high_resolution_clock::now();
 
   data.resize(_compressor->n_cols);
-
   _compressor->compressor->decompress(data.ptr());
+
   auto end = std::chrono::high_resolution_clock::now();
 
   delete _compressor;
@@ -417,56 +453,84 @@ float FullMatrix<T>::FPdecompress()
 template <typename T>
 FullMatrix<T> *FullMatrix<T>::FPdecompressCopy(FullMatrix<T> *result) const
 {
-  if(result == nullptr)
-    result = new FullMatrix<T>(rows_, cols_, false);
+  if(!isFPcompressed())
+  {
+    return copy(result);
+  }
 
-  data.copy(&result->data);
+  assert(this != result && "ERROR : Use FPdecompress() instead of FPDecompressCopy() for in-place decompression.");
+
+  if(result == nullptr)
+  {
+    result = new FullMatrix<T>(rows_, cols_, false);
+  }
+  else
+  {
+    if(result->_compressor)
+    {
+      delete result->_compressor;
+      result->_compressor = nullptr;
+    }
+    result->rows_ = rows_;
+    result->cols_ = cols_;
+    assert(result->data.rows == _compressor->n_rows);
+    if(result->data.cols != _compressor->n_cols || result->data.ptr() == nullptr)
+    {
+      result->data.resize(_compressor->n_cols);
+    }
+  }
+  
 
   if (diagonal) {
     if(!result->diagonal)
-      result->diagonal = new Vector<T>(rows());
+      result->diagonal = new Vector<T>(_compressor->n_rows);
     diagonal->copy(result->diagonal);
   }
+  else if (result->diagonal)
+  {
+    delete result->diagonal;
+    result->diagonal = nullptr;
+  }
 
-  result->rows_ = rows_;
-  result->cols_ = cols_;
+  if (pivots)
+  {
+    if (result->pivots)
+      free(result->pivots);
+    result->pivots = static_cast<int*>(malloc(static_cast<size_t>(_compressor->n_rows) * sizeof(int)));
+    HMAT_ASSERT(result->pivots);
+    memcpy(result->pivots, pivots, static_cast<size_t>(_compressor->n_rows) * sizeof(int));
+  }
+  else if (result->pivots)
+  {
+    free(result->pivots);
+    result->pivots = nullptr;
+  }
+
+
   result->triLower_ = triLower_;
   result->triUpper_ = triUpper_;
 
-   if(!isFPcompressed())
+  if(_compressor->compressor)
   {
-    return result;
+    assert(result->data.lda == result->data.rows);
+    auto start = std::chrono::high_resolution_clock::now();
+    _compressor->compressor->decompressCopy(result->data.ptr());
+    auto end = std::chrono::high_resolution_clock::now();
+    _compressor->decompressionTime = std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();
   }
-  if(!(_compressor->compressor))
-  {
-    return result;
-  }
-
-  auto start = std::chrono::high_resolution_clock::now();
-
-  result->data.resize(_compressor->n_cols);
-
-  _compressor->compressor->decompressCopy(result->data.ptr());
-  
-  auto end = std::chrono::high_resolution_clock::now();
-
-  _compressor->decompressionTime = std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();
-  
+ 
   return result;
-}
-
-
-
-template <typename T>
-bool FullMatrix<T>::isFPcompressed() const {
-    return _compressor != nullptr;
 }
 
 
 template<typename T> std::string FullMatrix<T>::description() const {
     std::ostringstream convert;
     convert << "FullMatrix " << this->rows_->description() << "x" << this->cols_->description() ;
-    convert << "norm=" << norm();
+    if (isFPcompressed()) {
+      convert << " [FPcompressed, ratio=" << _compressor->compressionRatio << "]";
+    } else {
+      convert << " norm=" << norm();
+    }
     return convert.str();
 }
 

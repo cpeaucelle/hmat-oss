@@ -157,6 +157,7 @@ template<typename T> void RkMatrix<T>::clear() {
 
 template<typename T>
 void RkMatrix<T>::gemv(char trans, T alpha, const ScalarArray<T>* x, T beta, ScalarArray<T>* y, Side side) const {
+  assert(!isFPcompressed() && "RkMatrix::gemv called on FP-compressed RkMatrix\n");
   if (rank() == 0) {
     if (beta != T(1)) {
       y->scale(beta);
@@ -489,7 +490,7 @@ void RkMatrix<T>::FPcompress(double epsilon, int slice_param, hmat_FPcompress_t 
       {
         ScalarArray<T> b_p = b->colsSubset(kp, kpOffset);
         _compressors->compressors_B[p]->compress(b_p.ptr(), size_b, delta_B);    
-        double ratio_B = _compressors->compressors_A[p]->get_ratio();
+        double ratio_B = _compressors->compressors_B[p]->get_ratio();
         size_c += (ratio_B > 0.0) ? (static_cast<double>(size_b) / ratio_B) : static_cast<double>(size_b);
       }
 
@@ -573,13 +574,12 @@ RkMatrix<T> *RkMatrix<T>::FPdecompressCopy(RkMatrix<T> *result) const
   }
 
 
-  if(!isFPcompressed())
+  if (!isFPcompressed())
   {
-    if(result->a) delete result->a;
-    if(result->b) delete result->b;
-
-    result->a = this->a->copy();
-    result->b = this->b->copy();
+    delete result->a;
+    delete result->b;
+    result->a = this->a ? this->a->copy() : nullptr;
+    result->b = this->b ? this->b->copy() : nullptr;
     return result;
   }
    
@@ -997,6 +997,10 @@ template<typename T> bool allSame(const RkMatrix<T>** rks, int n) {
 template<typename T>
 void RkMatrix<T>::formattedAddParts(double epsilon, const T* alpha, const RkMatrix<T>* const * parts,
                                     const int n, bool hook) {
+  HMAT_ASSERT_MSG(!isFPcompressed(), "formattedAddParts: 'this' is still FP-compressed!");
+  for (int i = 0; i < n; i++) {
+    HMAT_ASSERT_MSG(!parts[i] || !parts[i]->isFPcompressed(), "formattedAddParts: parts[%d] is still FP-compressed!", i);
+  }
   if(hook && formatedAddPartsHook && formatedAddPartsHook(this, epsilon, alpha, parts, n))
     return;
   // TODO check if formattedAddParts() actually uses sometimes this 'alpha' parameter (or is it always 1 ?)
@@ -1504,11 +1508,10 @@ void RkMatrix<T>::multiplyWithDiagOrDiagInv(const HMatrix<T> * d, bool inverse, 
 template<typename T> void RkMatrix<T>::gemmRk(double epsilon, char transHA, char transHB,
                                               T alpha, const HMatrix<T>* ha, const HMatrix<T>* hb) {
   DECLARE_CONTEXT;
-  bool recompressA = (ha->GetL1Position() == kOnL1) && ha->isFPcompressed();
-  if (recompressA) ha->FPdecompressL1();
-
-  bool recompressB = (hb->GetL1Position() == kOnL1) && hb->isFPcompressed();
-  if (recompressB) hb->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> ha_guard(ha);
+  FPL1ReadOnlyGuard<T> hb_guard(hb == ha ? ha_guard.matrix_ : hb);
+  ha = ha_guard.matrix_;
+  hb = hb_guard.matrix_;
 
   if (!ha->isLeaf() && !hb->isLeaf()) {
     // Recursion case
@@ -1522,8 +1525,7 @@ template<typename T> void RkMatrix<T>::gemmRk(double epsilon, char transHA, char
         HMatrix<T>* a_ik = transHA == 'N' ? ha->get(i, k) : ha->get(k, i);
         if(!a_ik) continue;
 
-        bool recompress_aik = (a_ik->GetL1Position() == kOnL1) && a_ik->isFPcompressed();
-        if (recompress_aik) a_ik->FPdecompressL1();
+        FPL1ReadOnlyGuard<T> a_ik_guard(a_ik);
 
         for (int j = 0; j < nbCols; j++) {
           int p = i + j * nbRows;
@@ -1535,10 +1537,9 @@ template<typename T> void RkMatrix<T>::gemmRk(double epsilon, char transHA, char
               const IndexSet* subCols = transHB == 'N' ? b_kj->cols() : b_kj->rows();
               subRks[p] = new RkMatrix<T>(nullptr, subRows, nullptr, subCols);
             }
-            subRks[p]->gemmRk(epsilon, transHA, transHB, alpha, a_ik, b_kj);
+            subRks[p]->gemmRk(epsilon, transHA, transHB, alpha, a_ik_guard.matrix_, b_kj);
           }
         } // j loop
-        if(recompress_aik) a_ik->FPcompressL1();
       } // k loop
     } // i loop
     // Reconstruction of C by adding the parts
@@ -1576,8 +1577,6 @@ template<typename T> void RkMatrix<T>::gemmRk(double epsilon, char transHA, char
       delete rk;
     }
   }
-  if (recompressA) ha->FPcompressL1();
-  if (recompressB) hb->FPcompressL1();   
 }
 
 template<typename T> void RkMatrix<T>::copy(const RkMatrix<T>* o) {

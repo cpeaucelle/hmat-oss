@@ -139,10 +139,10 @@ typedef struct hmat_fp_settings_struct {
     bool compressFull;
     bool compressRk;
     int L1depth;
-
+    bool decompressCopy; /** Decompress read-only blocks in temporary copies instead of in-place to avoid unnecessary recompression */
 } hmat_fp_settings_t;
 
-#define DEFAULT_FP_SETTINGS {.compressor = DEFAULT_COMPRESSOR, .slice_param = 4, .epsilonFP = 1e-4, .compressFull = true, .compressRk = true, .L1depth = 0 }
+#define DEFAULT_FP_SETTINGS {.compressor = DEFAULT_COMPRESSOR, .slice_param = 4, .epsilonFP = 1e-4, .compressFull = true, .compressRk = true, .L1depth = 0, .decompressCopy = true}
 
 /*! \brief Prepare block assembly.
  \param row_start starting row

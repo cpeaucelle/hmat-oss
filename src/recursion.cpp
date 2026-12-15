@@ -59,25 +59,30 @@ namespace hmat {
 
     for (int k=0 ; k<me()->nrChildRow() ; k++) {
       // Hkk <- Lkk * Dk * tLkk
+      me()->get(k,k)->FPdecompressL1();
       me()->get(k,k)->ldltDecomposition(progress);
       // Solve the rest of column k: solve Lik Dk tLkk = Hik and get Lik
       for (int i=k+1 ; i<me()->nrChildRow() ; i++) {
         if (!me()->get(i,k))
           continue;
-        me()->get(k,k)->solveUpperTriangularRight(me()->get(i,k), Factorization::LDLT, Diag::NONUNIT, Uplo::LOWER);
+        me()->get(i,k)->FPdecompressL1();
+        me()->get(k,k)->solveUpperTriangularRight(me()->get(i,k), Factorization::LDLT, Diag::NONUNIT, Uplo::LOWER, false);
         me()->get(i,k)->multiplyWithDiag(me()->get(k,k), Side::RIGHT, true);
       }
       // update the rest of the matrix [k+1, .., n]x[k+1, .., n] (below diag)
       for (int i=k+1 ; i<me()->nrChildRow() ; i++) {
         if (!me()->get(i,k))
           continue;
+        me()->get(i, k)->FPdecompressL1();
         // Hij <- Hij - Lik Dk tLjk
         // if i=j, we can use mdmtProduct, otherwise we use mdntProduct
         for (int j=k+1 ; j<i ; j++)
           if (me()->get(i,j) && me()->get(j,k))
             me()->get(i,j)->mdntProduct(me()->get(i,k), me()->get(k,k), me()->get(j,k)); // hij -= Lik.Dk.tLjk
         me()->get(i,i)->mdmtProduct(me()->get(i,k), me()->get(k,k)); //  hii -= Lik.Dk.tLik
+        me()->get(i,k)->FPcompressL1();
       }
+      me()->get(k, k)->FPcompressL1();
     }
 
   }
@@ -103,14 +108,16 @@ namespace hmat {
         for (int i=0 ; i<me()->nrChildRow() ; i++) {
           // Update b[k,i] with the contribution of the solutions already computed b[k,j] j<i
           if (!b->get(k, i)) continue;
+
+          if(i>0) b->get(k, i)->FPdecompressL1();
+
           for (int j=0 ; j<i ; j++) {
             const Mat* u_ji = (uplo == Uplo::LOWER ? me()->get(i, j) : me()->get(j, i));
             if (b->get(k, j) && u_ji)
-              b->get(k, i)->gemm('N', uplo == Uplo::LOWER ? 'T' : 'N', -1, b->get(k, j), u_ji, 1);
+              b->get(k, i)->gemm('N', uplo == Uplo::LOWER ? 'T' : 'N', -1, b->get(k, j), u_ji, 1, MainOp::OTHER, false);
           }
           // Solve the i-th diagonal system
-          if (b->get(k, i))
-            me()->get(i, i)->solveUpperTriangularRight(b->get(k,i), algo, diag, uplo);
+          me()->get(i, i)->solveUpperTriangularRight(b->get(k,i), algo, diag, uplo);
         }
 
     } else if (me()->nrChildRow()>1 && b->nrChildCol()==1 && b->nrChildRow()>1) {
@@ -208,10 +215,12 @@ namespace hmat {
         for (int i=0 ; i<me()->nrChildRow() ; i++) {
           // Update b[i,k] with the contribution of the solutions already computed b[j,k] j<i
           if (!b->get(i, k)) continue;
+
+          if(i > 0) b->get(i, k)->FPdecompressL1();
+
           for (int j=0 ; j<i ; j++)
             if (me()->get(i,j) && b->get(j,k))
-              b->get(i, k)->gemm('N', 'N', -1, me()->get(i, j), b->get(j,k),
-                                 1, mainOp);
+              b->get(i, k)->gemm('N', 'N', -1, me()->get(i, j), b->get(j,k), 1, mainOp, false);
           // Solve the i-th diagonal system
           me()->get(i, i)->solveLowerTriangularLeft(b->get(i,k), algo, diag, uplo, mainOp);
         }
@@ -264,26 +273,39 @@ namespace hmat {
         // inert diagonal block. The associated row & column are considered as also inert.
         continue;
       // Hkk <- Lkk * Ukk
+      me()->get(k,k)->FPdecompressL1();
       me()->get(k,k)->luDecomposition(progress);
       // Solve the rest of line k: solve Lkk Uki = Hki and get Uki
       for (int i=k+1 ; i<me()->nrChildRow() ; i++)
         if (me()->get(k,i))
           me()->get(k,k)->solveLowerTriangularLeft(me()->get(k,i), Factorization::LU, Diag::UNIT, Uplo::LOWER);
+
+      // When only a single sub-diagonal block remains in column k (e.g., binary tree),
+      // keep it uncompressed between the solve and the Schur update to avoid a redundant FP cycle.
+      const bool keepSingleBlock = (me()->nrChildRow() - k - 1) == 1;
+
       // Solve the rest of column k: solve Lik Ukk = Hik and get Lik
       for (int i=k+1 ; i<me()->nrChildRow() ; i++)
-        if (me()->get(i,k))
-          me()->get(k,k)->solveUpperTriangularRight(me()->get(i,k), Factorization::LU, Diag::NONUNIT, Uplo::UPPER);
+        if (me()->get(i,k)) {
+          me()->get(i, k)->FPdecompressL1();
+          me()->get(k,k)->solveUpperTriangularRight(me()->get(i,k), Factorization::LU, Diag::NONUNIT, Uplo::UPPER, !keepSingleBlock);
+        }
+      me()->get(k, k)->FPcompressL1();
       // update the rest of the matrix starting at (k+1, k+1)
       for (int i=k+1 ; i<me()->nrChildRow() ; i++) {
         if (!me()->get(i,k))
           continue;
-        for (int j=k+1 ; j<me()->nrChildRow() ; j++)
+        if(!keepSingleBlock) {
+          me()->get(i, k)->FPdecompressL1();
+        }
+        for (int j=k+1 ; j<me()->nrChildRow() ; j++) {
           // Hij <- Hij - Lik Ukj
           if (me()->get(i,j) && me()->get(k,j))
             me()->get(i,j)->gemm('N', 'N', -1, me()->get(i,k), me()->get(k,j), 1);
+        }
+        me()->get(i, k)->FPcompressL1();
       }
     }
-
   }
 
   template<typename T, typename Mat>
@@ -374,37 +396,37 @@ namespace hmat {
       // Hkk <- Lkk * tLkk
       me()->get(k,k)->FPdecompressL1();
       me()->get(k,k)->lltDecomposition(progress);
+
+      // When only a single sub-diagonal block remains in column k (e.g., binary tree),
+      // keep it uncompressed between the solve and the Schur update to avoid a redundant FP cycle.
+      const bool keepSingleBlock = (me()->nrChildRow() - k - 1) == 1;
+
       // Solve the rest of column k: solve Lik tLkk = Hik and get Lik
-      for (int i=k+1 ; i<me()->nrChildRow() ; i++)
+      for (int i=k+1 ; i<me()->nrChildRow() ; i++) 
+      {
         if (me()->get(i,k))
         {
           me()->get(i,k)->FPdecompressL1();
-          me()->get(k,k)->solveUpperTriangularRight(me()->get(i,k), Factorization::LLT, Diag::NONUNIT, Uplo::LOWER);
+          me()->get(k,k)->solveUpperTriangularRight(me()->get(i,k), Factorization::LLT, Diag::NONUNIT, Uplo::LOWER, !keepSingleBlock);
         }
+      }
+      me()->get(k, k)->FPcompressL1();
       // update the rest of the matrix [k+1, .., n]x[k+1, .., n] (below diag)
       for (int i=k+1 ; i<me()->nrChildRow() ; i++) {
         if (!me()->get(i,k))
           continue;
+        if(!keepSingleBlock) {
+          me()->get(i, k)->FPdecompressL1();
+        }
         for (int j=k+1 ; j<=i ; j++) {
           // Hij <- Hij - Lik tLjk
           if (me()->get(i,j) && me()->get(j,k))
           {
-            me()->get(i,j)->FPdecompressL1();
-            me()->get(j,k)->FPdecompressL1();
-            me()->get(i,j)->gemm('N', 'T', -1, me()->get(i,k), me()->get(j,k), 1, MainOp::OTHER, false);
-            me()->get(i,j)->FPcompressL1();
-            //get(j,k) is not recompressed immediatly for optimisation: it is reused in later loops after
+            me()->get(i,j)->gemm('N', 'T', -1, me()->get(i,k), me()->get(j,k), 1);
           }
         }
         me()->get(i,k)->FPcompressL1();
       }
-      for (int j=k+1 ; j<me()->nrChildRow() ; j++) {
-          if (me()->get(j,k))
-          {
-            me()->get(j,k)->FPcompressL1();
-          }
-        }
-      me()->get(k,k)->FPcompressL1();
     }
   }
 

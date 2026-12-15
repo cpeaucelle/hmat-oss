@@ -148,22 +148,13 @@ HMatrix<T>::HMatrix(const ClusterTree* _rows, const ClusterTree* _cols, const hm
     rank_(UNINITIALIZED_BLOCK), approximateRank_(UNINITIALIZED_BLOCK),
     isUpper(false), isLower(false),
     isTriUpper(false), isTriLower(false), keepSameRows(true), keepSameCols(true), temporary_(false),
-    ownRowsClusterTree_(false), ownColsClusterTree_(false), localSettings(settings, 1e-4)
+    ownRowsClusterTree_(false), ownColsClusterTree_(false), localSettings(settings, FPSettings, 1e-4)
 {
-
-  if(FPSettings)
-  {
-    localSettings.FPSettings = FPSettings;
-  }
-  else
-  {
-    static hmat_fp_settings_t default_s = DEFAULT_FP_SETTINGS;
-    localSettings.FPSettings = &default_s;
-  }
-  this->SetFPCompressionSettings(localSettings.FPSettings);
-
   if (isVoid())
+  {
+    this->updateL1Position();
     return;
+  }
   const bool lowRank = admissibilityCondition->isLowRank(*rows_, *cols_);
   if (!split(admissibilityCondition, lowRank, symFlag)) {
     // If we cannot split, we are on a leaf
@@ -178,13 +169,11 @@ HMatrix<T>::HMatrix(const ClusterTree* _rows, const ClusterTree* _cols, const hm
   }
   assert(!this->isLeaf() || isAssembled());
 
+  this->updateL1Position();
   if(this->isLeaf())
   {
     fpProfile_ = FPCompressionProfile();
   }
-  
- 
-
 }
 
 
@@ -243,24 +232,15 @@ HMatrix<T>::HMatrix(const hmat::MatrixSettings * settings, hmat_fp_settings_t * 
     rk_(NULL), rank_(UNINITIALIZED_BLOCK), approximateRank_(UNINITIALIZED_BLOCK),
     isUpper(false), isLower(false), isTriUpper(false), isTriLower(false),
     keepSameRows(true), keepSameCols(true), temporary_(false), ownRowsClusterTree_(false),
-    ownColsClusterTree_(false), localSettings(settings, -1.0)
+    ownColsClusterTree_(false), localSettings(settings, FPSettings, -1.0)
     {
-      if(FPSettings)
-      {
-        localSettings.FPSettings = FPSettings;
-      }
-      else
-      {
-        // L'ajout du mot-clé "static" permet à la variable de survivre à la fin du constructeur
-        static hmat_fp_settings_t default_s = DEFAULT_FP_SETTINGS;
-        localSettings.FPSettings = &default_s;
-      }
+     
       if(this->isLeaf())
       {
         fpProfile_ = FPCompressionProfile();
       }
 
-      this->SetFPCompressionSettings(localSettings.FPSettings);
+      this->updateL1Position();
 }
 
 template<typename T> HMatrix<T> * HMatrix<T>::internalCopy(bool temporary, bool withRowChild, bool withColChild) const {
@@ -268,8 +248,10 @@ template<typename T> HMatrix<T> * HMatrix<T>::internalCopy(bool temporary, bool 
     r->rows_ = rows_;
     r->cols_ = cols_;
     r->temporary_ = temporary;
+    r->depth = this->depth;
+    r->L1position = this->L1position;
+    r->isFPCompressible_ = this->isFPCompressible_;
     r->localSettings.epsilon_ = localSettings.epsilon_;
-    r->localSettings.FPSettings = localSettings.FPSettings;
     if(withRowChild || withColChild) {
         // Here, we come from HMatrixHandle<T>::createGemmTemporaryRk()
         // we want to go 1 level below data (which is an Rk)
@@ -284,15 +266,18 @@ template<typename T> HMatrix<T> * HMatrix<T>::internalCopy(bool temporary, bool 
                 child->temporary_ = temporary;
                 child->rows_ = withRowChild ? rows_->getChild(i) : rows_;
                 child->cols_ = withColChild ? cols_->getChild(j) : cols_;
+                child->depth = this->depth + 1;
+                child->isFPCompressible_ = this->isFPCompressible_;
                 child->localSettings.epsilon_ = localSettings.epsilon_;
-                child->localSettings.FPSettings = localSettings.FPSettings;
                 assert(child->rows_ != NULL);
                 assert(child->cols_ != NULL);
                 assert(child->localSettings.epsilon_ > 0);
                 child->rk(NULL);
                 r->insertChild(i, j, child);
+                child->updateL1Position();
             }
         }
+        r->updateL1Position();
     }
     return r;
 }
@@ -303,6 +288,9 @@ template<typename T> HMatrix<T>* HMatrix<T>::internalCopy(
     r->temporary_ = true;
     r->rows_ = rows;
     r->cols_ = cols;
+    r->depth = this->depth; 
+    r->L1position = this->L1position; 
+    r->isFPCompressible_ = this->isFPCompressible_;
     r->localSettings.epsilon_ = localSettings.epsilon_;
     r->localSettings.FPSettings = localSettings.FPSettings;
     return r;
@@ -432,14 +420,22 @@ void HMatrix<T>::assembleSymmetric(Assembly<T>& f,
   }
 
   if (this->isLeaf()) {
+    // Defer FP compression until after copying/transposing this leaf into upper. 
+    // Setting temporarily isFPCompressible_ to false prevent any FP compression during this->assembl(f, ao);
+    const bool wasFPCompressible = isFPCompressible_;
+    isFPCompressible_ = false;
     // If the leaf is admissible, matrix assembly and compression.
     // if not we keep the matrix.
     this->assemble(f, ao);
+    isFPCompressible_ = wasFPCompressible;
+
     if (isRkMatrix()) {
       if ((!onlyLower) && (upper != this)) {
         // Admissible leaf: a matrix represented by AB^t is transposed by exchanging A and B.
-        RkMatrix<T>* newRk = rk()->copy();
-        newRk->transpose();
+        RkMatrix<T>* newRk = rk() ? rk()->copy() : NULL;
+        if(newRk) {
+          newRk->transpose();
+        }
         if(upper->isRkMatrix() && upper->rk() != NULL)
             delete upper->rk();
         upper->rk(newRk);
@@ -492,6 +488,9 @@ void HMatrix<T>::assembleSymmetric(Assembly<T>& f,
     assembledRecurse();
   }
   this->FPcompressL1();
+  if(!onlyLower && upper && upper != this) {
+    upper->FPcompressL1();
+  }
 }
 
 template<typename T> void HMatrix<T>::info(hmat_info_t & result) {
@@ -549,6 +548,8 @@ void HMatrix<T>::profile(HMatProfile & result)
   size_t size = c*r;
 
   if (this->isLeaf()) {
+    if(this->isNull()) return;
+
     if (isFullMatrix()) {
       result.n_full_blocs[size] +=1;
 
@@ -579,19 +580,22 @@ void HMatrix<T>::profile(HMatProfile & result)
         result.non_diag_full_overheads[this->depth].push_back(fpProfile_.compressionTimeTotal + fpProfile_.decompressionTimeTotal);
       }
 
-    } else {
+    } else if(isRkMatrix()) {
+      const int r_rk = (rk() && !rk()->isFPcompressed()) 
+                            ? rk()->rank() 
+                            : (rank_ >= 0 ? rank_ : 0);
       //printf("Rk Bloc of size %ld and rank %d\n", size, rk()->rank());
-      result.n_rk_blocs[rk()->rank()][size] +=1;
+      result.n_rk_blocs[r_rk][size] +=1;
       
-      result.rk_comp_ratios[rk()->rank()][size].push_back(fpProfile_.lastRatio);
+      result.rk_comp_ratios[r_rk][size].push_back(fpProfile_.lastRatio);
 
-      result.rk_comp_times[rk()->rank()][size].push_back(fpProfile_.compressionTimeTotal);
+      result.rk_comp_times[r_rk][size].push_back(fpProfile_.compressionTimeTotal);
 
-      result.rk_decomp_times[rk()->rank()][size].push_back(fpProfile_.decompressionTimeTotal);
+      result.rk_decomp_times[r_rk][size].push_back(fpProfile_.decompressionTimeTotal);
 
-      result.rk_comp_nb[rk()->rank()][size].push_back(fpProfile_.nbCompressions);
+      result.rk_comp_nb[r_rk][size].push_back(fpProfile_.nbCompressions);
 
-      result.rk_decomp_nb[rk()->rank()][size].push_back(fpProfile_.nbDecompressions);
+      result.rk_decomp_nb[r_rk][size].push_back(fpProfile_.nbDecompressions);
      
 
       if(isOnDiagonal)
@@ -635,6 +639,11 @@ void HMatrix<T>::profile(HMatProfile & result)
 
 template<typename T>
 void HMatrix<T>::eval(FullMatrix<T>* result, bool renumber) const {
+  FPL1ReadOnlyGuard<T> ro(this);
+  if (ro.ownsCopy) {
+    ro.matrix_->eval(result, renumber);
+  }
+
   if (this->isLeaf()) {
     if (this->isNull()) return;
     FullMatrix<T> *mat = isRkMatrix() ? rk()->eval() : full();
@@ -665,6 +674,12 @@ void HMatrix<T>::eval(FullMatrix<T>* result, bool renumber) const {
 template<typename T>
 void HMatrix<T>::evalPart(FullMatrix<T>* result, const IndexSet* _rows,
                           const IndexSet* _cols) const {
+  FPL1ReadOnlyGuard<T> ro(this);
+  if (ro.ownsCopy) {
+    ro.matrix_->evalPart(result, _rows, _cols);
+    return;
+  }
+
   if (this->isLeaf()) {
     if (this->isNull()) return;
     FullMatrix<T> *mat = isRkMatrix() ? rk()->eval() : full();
@@ -692,7 +707,10 @@ template<typename T> double HMatrix<T>::normSqr() const {
   if (rows()->size() == 0 || cols()->size() == 0) {
     return result;
   }
-  this->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> ro(this);
+  if(ro.ownsCopy) {
+    return ro.matrix_->normSqr();
+  }
   if (this->isLeaf() && isAssembled() && !isNull()) {
     if (isRkMatrix()) {
       result = rk()->normSqr();
@@ -709,7 +727,6 @@ template<typename T> double HMatrix<T>::normSqr() const {
       }
     }
   }
-  this->FPcompressL1();
   return result;
 }
 
@@ -720,7 +737,10 @@ template<typename T> T HMatrix<T>::approximateLargestEigenvalue(int max_iter, do
   if (rows()->size() == 0 || cols()->size() == 0) {
     return 0.0;
   }
-  this->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> ro(this);
+  if (ro.ownsCopy) {
+    return ro.matrix_->approximateLargestEigenvalue(max_iter, epsilon);
+  }
   const int nrow = rows()->size();
   Vector<T>  xv(nrow);
   Vector<T>  xv1(nrow);
@@ -732,7 +752,6 @@ template<typename T> T HMatrix<T>::approximateLargestEigenvalue(int max_iter, do
   double normx = x->norm();
   if (normx == 0.0)
   {
-    this->FPcompressL1();
     return approximateLargestEigenvalue(max_iter - 1, epsilon);
   }
   x->scale(static_cast<T>(1.0/normx));
@@ -754,20 +773,18 @@ template<typename T> T HMatrix<T>::approximateLargestEigenvalue(int max_iter, do
     // Decrease max_iter to prevent infinite recursion.
     if (normx == 0.0)
     {
-      this->FPcompressL1();
       return approximateLargestEigenvalue(max_iter - 1, epsilon);
     }
     x1->scale(static_cast<T>(1.0/normx));
     std::swap(x,x1);
     iter++;
   } while(iter < max_iter && std::abs(aev - aev_p) > epsilon * aev);
-  this->FPcompressL1();
   return ev;
 }
 
 
 template<typename T>
-void HMatrix<T>::scale(T alpha) {
+void HMatrix<T>::scale(T alpha, bool FPrecompress) {
   if(alpha == T(0)) {
     this->clear();
     return;
@@ -791,7 +808,9 @@ void HMatrix<T>::scale(T alpha) {
       }
     }
   }
-  this->FPcompressL1();
+  if (FPrecompress) {
+    this->FPcompressL1();
+  }
 }
 
 template<typename T>
@@ -828,6 +847,7 @@ bool HMatrix<T>::coarsen(double epsilon, HMatrix<T>* upper, bool force) {
         this->removeChild(i);
       this->children.clear();
       rk(candidate);
+      this->updateL1Position();
       assert(this->isLeaf());
       assert(isRkMatrix());
       // If necessary, replace 'upper' by the new Rk matrix transposed (exchange a and b)
@@ -838,6 +858,7 @@ bool HMatrix<T>::coarsen(double epsilon, HMatrix<T>* upper, bool force) {
         RkMatrix<T>* newRk = candidate->copy();
         newRk->transpose();
         upper->rk(newRk);
+        upper->updateL1Position();
         assert(upper->isLeaf());
         assert(upper->isRkMatrix());
       }
@@ -872,7 +893,11 @@ template<typename T>
 void HMatrix<T>::gemv(char matTrans, T alpha, const ScalarArray<T>* x, T beta, ScalarArray<T>* y, Side side) const {
   if (rows()->size() == 0 || cols()->size() == 0) return;
   // The dimensions of the H-matrix and the 2 ScalarArrays must match exactly
-  this->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> ro(this);
+  if (ro.ownsCopy) {
+    ro.matrix_->gemv(matTrans, alpha, x, beta, y, side);
+    return;
+  }
   if(side == Side::LEFT) {
     // Y + H * X
     assert(x->cols == y->cols);
@@ -935,7 +960,6 @@ void HMatrix<T>::gemv(char matTrans, T alpha, const ScalarArray<T>* x, T beta, S
       rk()->gemv(matTrans, alpha, x, 1, y, side);
     }
   }
-  this->FPcompressL1();
 }
 
 template<typename T>
@@ -1011,7 +1035,11 @@ template<typename T> bool listAllRk(const HMatrix<T> * m, vector<const RkMatrix<
  */
 template <typename T> void HMatrix<T>::axpy(T alpha, const HMatrix<T> *x) {
   this->FPdecompressL1();
-  x->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> x_guard(x);
+  if (x_guard.ownsCopy) {
+    this->axpy(alpha, x_guard.matrix_);
+    return;
+  }
   if (x->isLeaf()) {
     if (x->isNull()) {
       // nothing to do
@@ -1054,7 +1082,6 @@ template <typename T> void HMatrix<T>::axpy(T alpha, const HMatrix<T> *x) {
       }
   }
   this->FPcompressL1();
-  x->FPcompressL1();
 }
 
 /** @brief AXPY between 'this' an H matrix and a subset of B with B a RkMatrix */
@@ -1223,6 +1250,9 @@ template<typename T> HMatrix<T> * HMatrix<T>::subset(
     if(this->isLeaf()) {
         HMatrix<T> * tmpMatrix = new HMatrix<T>(this->localSettings.global, this->localSettings.FPSettings);
         tmpMatrix->temporary_=true;
+        tmpMatrix->depth = this->depth;
+        tmpMatrix->SetL1Position(kBelowL1);
+        tmpMatrix->setFPCompressible(false);
         tmpMatrix->localSettings.epsilon_ = localSettings.epsilon_;
         tmpMatrix->localSettings.FPSettings = localSettings.FPSettings;
         ClusterTree * r = rows_->slice(rows->offset(), rows->size());
@@ -1305,9 +1335,6 @@ template<typename T> void HMatrix<T>::uncompatibleGemm(char transA, char transB,
     HMatrix<T> * vvb = NULL;
     HMatrix<T> * vvc = NULL;
 
-    this->FPdecompressL1();
-    a->FPdecompressL1();
-    b->FPdecompressL1();
     // Create va & vb = the subsets of a & b that match each other for doing the product f(a).f(b)
     // We modify the columns of f(a) and the rows of f(b)
     makeCompatible<T>(transA != 'N', transB == 'N', a, b, va, vb);
@@ -1320,10 +1347,6 @@ template<typename T> void HMatrix<T>::uncompatibleGemm(char transA, char transB,
         delete va;
       if(vb != b)
         delete vb;
-
-      this->FPcompressL1();
-      a->FPcompressL1();
-      b->FPcompressL1();
       return;
     }
     // Create vva & vc = the subsets of va & c (=this) that match each other for doing the sum c+f(a).f(b)
@@ -1355,10 +1378,6 @@ template<typename T> void HMatrix<T>::uncompatibleGemm(char transA, char transB,
         delete vvb;
     if(vvc != this)
         delete vvc;
-
-    this->FPcompressL1();
-    a->FPcompressL1();
-    b->FPcompressL1();
 }
 
 template<typename T>
@@ -1481,9 +1500,6 @@ HMatrix<T>::recursiveGemm(char transA, char transB, T alpha, const HMatrix<T>* a
     if(isVoid() || a->isVoid())
         return;
 
-    this->FPdecompressL1();
-    a->FPdecompressL1();
-    b->FPdecompressL1();
     // None of the matrices is a leaf
     if (!this->isLeaf() && !a->isLeaf() && !b->isLeaf()) {
         int row_a = transA == 'N' ? a->nrChildRow() : a->nrChildCol();
@@ -1512,6 +1528,7 @@ HMatrix<T>::recursiveGemm(char transA, char transB, T alpha, const HMatrix<T>* a
                     continue;
                 }
 
+                child->FPdecompressL1();
                 for (int iA = 0; iA < row_a; iA++) {
                   if (!is_compatible_a_c[iA * row_c + i])
                     continue;
@@ -1523,18 +1540,24 @@ HMatrix<T>::recursiveGemm(char transA, char transB, T alpha, const HMatrix<T>* a
                       const HMatrix<T> * childA = a->getChildForGEMM(tA, iA, k);
                       if(!childA)
                         continue;
+                      FPL1ReadOnlyGuard<T> childA_guard(childA);
                       for (int l = 0; l < row_b; l++) {
                         if (!is_compatible_a_b[k * row_b + l])
                           continue;
                         char tB = transB;
                         const HMatrix<T> * childB = b->getChildForGEMM(tB, l, jB);
                         if(childB)
-                          child->gemm(tA, tB, alpha, childA, childB, 1);
+                        {
+                          FPL1ReadOnlyGuard<T> childB_guard(childB == childA ? childA_guard.matrix_ : childB);
+                          child->gemm(tA, tB, alpha, childA_guard.matrix_, childB_guard.matrix_, 1, MainOp::OTHER, false);
+                        }
                       }
                     }
                   }
                 }
+                child->FPcompressL1();
             }
+
         }
         delete [] is_compatible_a_b;
         delete [] is_compatible_a_c;
@@ -1542,10 +1565,6 @@ HMatrix<T>::recursiveGemm(char transA, char transB, T alpha, const HMatrix<T>* a
     } // if (!this->isLeaf() && !a->isLeaf() && !b->isLeaf())
     else
         uncompatibleGemm(transA, transB, alpha, a, b);
-
-  this->FPcompressL1();
-  a->FPcompressL1();
-  b->FPcompressL1();
 }
 
 /**
@@ -1560,6 +1579,10 @@ HMatrix<T>::recursiveGemm(char transA, char transB, T alpha, const HMatrix<T>* a
 template<typename T> void fullHHGemm(HMatrix<T> *c, char transA, char transB, T alpha, const HMatrix<T>* a, const HMatrix<T>*b) {
   assert(c->isLeaf());
   assert(!c->isRkMatrix());
+  FPL1ReadOnlyGuard<T> a_guard(a);
+  FPL1ReadOnlyGuard<T> b_guard(b == a ? a_guard.matrix_ : b);
+  a = a_guard.matrix_;
+  b = b_guard.matrix_;
   if(!a->isLeaf() && !b->isLeaf()) {
     for (int i = 0; i < (transA=='N' ? a->nrChildRow() : a->nrChildCol()) ; i++) {
       for (int j = 0; j < (transB=='N' ? b->nrChildCol() : b->nrChildRow()) ; j++) {
@@ -1587,10 +1610,6 @@ HMatrix<T>::leafGemm(char transA, char transB, T alpha, const HMatrix<T>* a, con
     assert((transA == 'N' ? *a->rows() : *a->cols()) == *this->rows()); // compatibility of A*B + this : Rows
     assert((transB == 'N' ? *b->cols() : *b->rows()) == *this->cols()); // compatibility of A*B + this : columns
 
-    this->FPdecompressL1();
-    a->FPdecompressL1();
-    b->FPdecompressL1();
-
     // One of the matrices is a leaf
     assert(this->isLeaf() || a->isLeaf() || b->isLeaf());
 
@@ -1601,9 +1620,6 @@ HMatrix<T>::leafGemm(char transA, char transB, T alpha, const HMatrix<T>* a, con
         if (a->isRkMatrix() || b->isRkMatrix()) {
             if ((a->isRkMatrix() && a->isNull())
                     || (b->isRkMatrix() && b->isNull())) {
-                this->FPcompressL1();
-                a->FPcompressL1();
-                b->FPcompressL1();
                 return;
             }
             RkMatrix<T>* rkMat = HMatrix<T>::multiplyRkMatrix(lowRankEpsilon(), transA, transB, a, b);
@@ -1619,9 +1635,6 @@ HMatrix<T>::leafGemm(char transA, char transB, T alpha, const HMatrix<T>* a, con
                 delete fullMat;
             }
         }
-        this->FPcompressL1();
-        a->FPcompressL1();
-        b->FPcompressL1();
         return;
     }
 
@@ -1646,18 +1659,12 @@ HMatrix<T>::leafGemm(char transA, char transB, T alpha, const HMatrix<T>* a, con
             rk(new RkMatrix<T>(NULL, rows(), NULL, cols()));
         rk()->gemmRk(lowRankEpsilon(), transA, transB, alpha, a, b);
         rank_ = rk()->rank();
-        this->FPcompressL1();
-        a->FPcompressL1();
-        b->FPcompressL1();
         return;
     }
 
     // a, b are H matrices and 'this' is full
     if ( this->isLeaf() && ((!a->isLeaf() && !b->isLeaf()) || isNull()) ) {
       fullHHGemm(this, transA, transB, alpha, a, b);
-      this->FPcompressL1();
-      a->FPcompressL1();
-      b->FPcompressL1();
       return;
     }
 
@@ -1667,9 +1674,6 @@ HMatrix<T>::leafGemm(char transA, char transB, T alpha, const HMatrix<T>* a, con
         assert(a->isRkMatrix() || b->isRkMatrix());
         if ((a->isRkMatrix() && a->isNull())
                 || (b->isRkMatrix() && b->isNull())) {
-            this->FPcompressL1();
-            a->FPcompressL1();
-            b->FPcompressL1();
             return;
         }
         RkMatrix<T>* rkMat = HMatrix<T>::multiplyRkMatrix(lowRankEpsilon(), transA, transB, a, b);
@@ -1677,9 +1681,6 @@ HMatrix<T>::leafGemm(char transA, char transB, T alpha, const HMatrix<T>* a, con
         delete rkMat;
     } else if(a->isLeaf() && b->isLeaf() && isFullMatrix()){
         full()->gemm(transA, transB, alpha, a->full(), b->full(), 1);
-        this->FPcompressL1();
-        a->FPcompressL1();
-        b->FPcompressL1();
         return;
     } else {
       // if a or b is a leaf, it is Full (since Rk have been treated before)
@@ -1697,20 +1698,22 @@ HMatrix<T>::leafGemm(char transA, char transB, T alpha, const HMatrix<T>* a, con
         fullMat->scale(alpha);
       }
     }
-    this->FPcompressL1();
-    a->FPcompressL1();
-    b->FPcompressL1();
 }
 
 template<typename T>
-void HMatrix<T>::gemm(char transA, char transB, T alpha, const HMatrix<T>* a, const HMatrix<T>* b, T beta, MainOp, bool FPrecompress) {
+void HMatrix<T>::gemm(char transA, char transB, T alpha, const HMatrix<T>* a, const HMatrix<T>* b, T beta, MainOp mainOp, bool FPrecompress) {
   // Computing a(m,0) * b(0,n) here may give wrong results because of format conversions, exit early
   if(isVoid() || a->isVoid())
       return;
 
   this->FPdecompressL1();
-  a->FPdecompressL1();
-  b->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> a_guard(a);
+  FPL1ReadOnlyGuard<T> b_guard(b == a ? a_guard.matrix_ : b);
+  if(a_guard.ownsCopy || b_guard.ownsCopy)
+  {
+    this->gemm(transA, transB, alpha, a_guard.matrix_, b_guard.matrix_, beta, mainOp, FPrecompress);
+    return;
+  }
 
   // This and B are Rk matrices with the same panel 'b' -> the gemm is only applied on the panels 'a'
   if(isRkMatrix() && !isNull() && b->isRkMatrix() && !b->isNull() && rk()->b == b->rk()->b) {
@@ -1724,12 +1727,10 @@ void HMatrix<T>::gemm(char transA, char transB, T alpha, const HMatrix<T>* a, co
     ScalarArray<T> cSubset(rk()->a->rowsSubset( r->offset() -    rows()->offset(), r->size()));
     ScalarArray<T> bSubset(b->rk()->a->rowsSubset( c->offset() - b->rows()->offset(), c->size()));
     a->gemv(transA, alpha, &bSubset, beta, &cSubset);
-      if(FPrecompress)
-      {
-        this->FPcompressL1();
-        a->FPcompressL1();
-        b->FPcompressL1();
-      }
+    if(FPrecompress)
+    {
+      this->FPcompressL1();
+    }
     return;
   }
 
@@ -1748,16 +1749,14 @@ void HMatrix<T>::gemm(char transA, char transB, T alpha, const HMatrix<T>* a, co
     ScalarArray<T> cSubset(rk()->b->rowsSubset( c->offset() -    cols()->offset(), c->size()));
     ScalarArray<T> aSubset(a->rk()->b->rowsSubset( r->offset() - a->cols()->offset(), r->size()));
     b->gemv(transB == 'N' ? 'T' : 'N', alpha, &aSubset, beta, &cSubset);
-      if(FPrecompress)
-      {
-        this->FPcompressL1();
-        a->FPcompressL1();
-        b->FPcompressL1();
-      }
+    if(FPrecompress)
+    {
+      this->FPcompressL1();
+    }
     return;
   }
 
-  this->scale(beta);
+  this->scale(beta, this->GetL1Position() == kAboveL1);
 
   if((a->isLeaf() && (!a->isAssembled() || a->isNull())) ||
      (b->isLeaf() && (!b->isAssembled() || b->isNull()))) {
@@ -1767,8 +1766,6 @@ void HMatrix<T>::gemm(char transA, char transB, T alpha, const HMatrix<T>* a, co
       if(FPrecompress)
       {
         this->FPcompressL1();
-        a->FPcompressL1();
-        b->FPcompressL1();
       }
       return;
   }
@@ -1780,8 +1777,6 @@ void HMatrix<T>::gemm(char transA, char transB, T alpha, const HMatrix<T>* a, co
   if(FPrecompress)
   {
     this->FPcompressL1();
-    a->FPcompressL1();
-    b->FPcompressL1();
   }
 }
 
@@ -1829,7 +1824,11 @@ void HMatrix<T>::FPratio(hmat_FPCompressionRatio_t &result)
   }
 
   if (this->isLeaf()) {
-    double cr = fpProfile_.lastRatio;
+    if (this->isNull()) {
+      return;
+    }
+
+    double cr = (fpProfile_.lastRatio > 0.0) ? fpProfile_.lastRatio : 1.0;
 
     if (isFullMatrix()) {
       size_t size = r*c * sizeof(T);
@@ -1837,10 +1836,12 @@ void HMatrix<T>::FPratio(hmat_FPCompressionRatio_t &result)
       result.size_Full += size;
       result.size_Full_compressed += size / cr;
 
-    } else {
-      size_t k = rk()->rank();
-      size_t size = k*(r + c) * sizeof(T);
+    } else if(isRkMatrix()) {
+      size_t k = (rk() && !rk()->isFPcompressed()) 
+                    ? static_cast<size_t>(rk()->rank()) 
+                    : (rank_ >= 0 ? static_cast<size_t>(rank_) : 0);
 
+      size_t size = k*(r + c) * sizeof(T);
       result.size_Rk += size;
       result.size_Rk_compressed += size / cr;
     }
@@ -1951,83 +1952,66 @@ void HMatrix<T>::FPdecompress() const
 
 
 template <typename T>
-HMatrix<T> *HMatrix<T>::FPdecompressCopy(HMatrix<T> *result, bool isRootTree)
+HMatrix<T> *HMatrix<T>::FPdecompressCopy(HMatrix<T> *result, bool isRootTree) const
 {
 
   if(isRootTree) 
   {
-    result = this->copyStructure();
-    result->ownClusterTrees(false, false);
+    if(result == nullptr)
+    {
+      result = this->copyStructure();
+      result->ownClusterTrees(false, false);
+    }
+    result->setFPCompressible(false);
   }
+  result->SetL1Position(kBelowL1);
 
   if (this->isLeaf()) {
     if (isFullMatrix() && full()) {
-      // 1. On prépare le pointeur de destination
-      if(full()->isFPcompressed())
-      { 
-        FullMatrix<T>* destPtr = (result->isFullMatrix()) ? result->full() : NULL;
-        
-        // 2. SI il n'existe pas, on le crée MANUELLEMENT avec les pointeurs PARTAGÉS de la HMatrix
-        if (!destPtr) {
-            // On caste pour récupérer les IndexSet de la HMatrix parente
-            IndexSet* sharedRows = const_cast<IndexSet*>(static_cast<const IndexSet*>(result->rows()));
-            IndexSet* sharedCols = const_cast<IndexSet*>(static_cast<const IndexSet*>(result->cols()));
-            
-            // On crée la FullMatrix avec CES pointeurs
-            destPtr = new FullMatrix<T>(sharedRows, sharedCols);
-            
-            // On l'attache tout de suite
-            result->full(destPtr);
+      FullMatrix<T>* destPtr = (result->isFullMatrix()) ? result->full() : nullptr;
+      bool wasCompressed = full()->isFPcompressed();
+      destPtr = full()->FPdecompressCopy(destPtr);
+      if (full()->diagonal) {
+        if (!destPtr->diagonal) {
+          destPtr->diagonal = new Vector<T>(full()->rows());
+          HMAT_ASSERT(destPtr->diagonal);
         }
-
-        // 3. On remplit les données (la fonction va utiliser destPtr sans toucher aux pointeurs rows/cols)
-        full()->FPdecompressCopy(destPtr);
+        full()->diagonal->copy(destPtr->diagonal);
+      }
+      result->full(destPtr);
+      if(wasCompressed && full()->_compressor)
+      {
         this->fpProfile_.decompressionTimeTotal += full()->_compressor->decompressionTime;
         this->fpProfile_.nbDecompressions += 1;
-      }
-      else{
-        result->full(this->full()->copy());
-      }
-      
+      }      
     } else if (isRkMatrix() && rk()){
-      // 1. On prépare le pointeur
       if(rk()->isFPcompressed())
       {
-        RkMatrix<T>* destPtr = (result->isRkMatrix()) ? result->rk() : NULL;
-        
-        // 2. SI il n'existe pas, on le crée MANUELLEMENT avec les pointeurs PARTAGÉS
+        RkMatrix<T>* destPtr = (result->isRkMatrix()) ? result->rk() : nullptr;
         if (!destPtr) {
-          IndexSet* sharedRows = const_cast<IndexSet*>(static_cast<const IndexSet*>(result->rows()));
-          IndexSet* sharedCols = const_cast<IndexSet*>(static_cast<const IndexSet*>(result->cols()));
-          
-          // On crée la RkMatrix avec CES pointeurs (et NULL pour les données a,b pour l'instant)
-          destPtr = new RkMatrix<T>(NULL, sharedRows, NULL, sharedCols);
-          
-          // On l'attache tout de suite
-          result->rk(destPtr);
+          destPtr = new RkMatrix<T>(nullptr, result->rows(), nullptr, result->cols());
         }
-
-        // 3. On remplit les données
-        
         rk()->FPdecompressCopy(destPtr);
-
-        result->rank(destPtr->rank());
-     
-        this->fpProfile_.decompressionTimeTotal += rk()->_compressors->decompressionTime;
-        this->fpProfile_.nbDecompressions += 1;
+        result->rk(destPtr);
+        if(rk()->_compressors) {
+          this->fpProfile_.decompressionTimeTotal += rk()->_compressors->decompressionTime;
+          this->fpProfile_.nbDecompressions += 1;
+        }
       }
       else{
-        result->rk(this->rk()->copy());
+        if(result->isRkMatrix() && result->rk()){
+          result->rk()->copy(this->rk());
+          result->rank_ = result->rk()->rank();
+        }
+        else {
+          result->rk(this->rk()->copy());
+        }
       }
-      
-
     }
   } else {
-    for (int i = 0; i < nrChildRow(); i++) {
-      for(int j = 0; j < nrChildCol(); j++) {
-        if(get(i,j)) {
-          get(i,j)->FPdecompressCopy(result->get(i,j), false);
-        }
+    for (int i = 0; i < this->nrChild(); i++) {
+      if(this->getChild(i)) {
+        this->getChild(i)->FPdecompressCopy(result->getChild(i), false);
       }
     }
   }
@@ -2075,18 +2059,7 @@ void HMatrix<T>::SetFPCompressionSettings(hmat_fp_settings_t* settings){
   
   localSettings.FPSettings = settings;
 
-  if(this->depth == localSettings.FPSettings->L1depth || (this->isLeaf() && this->depth < localSettings.FPSettings->L1depth) )
-  {
-    this->L1position = kOnL1;
-  }
-  else if(this->depth > localSettings.FPSettings->L1depth)
-  {
-    this->L1position = kBelowL1;
-  }
-  else
-  {
-    this->L1position = kAboveL1;
-  }
+  this->updateL1Position();
 
   if (this->isLeaf()) {
     return;
@@ -2138,8 +2111,14 @@ FullMatrix<T>* multiplyHFull(char transH, char transM,
 
 template<typename T>
 RkMatrix<T>* HMatrix<T>::multiplyRkMatrix(double epsilon, char transA, char transB, const HMatrix<T>* a, const HMatrix<T>* b){
+  assert(a->GetL1Position() == kAboveL1 || !a->isFPcompressed());
+  assert(b->GetL1Position() == kAboveL1 || !b->isFPcompressed());
   // We know that one of the matrices is a RkMatrix
   assert(a->isRkMatrix() || b->isRkMatrix());
+  FPL1ReadOnlyGuard<T> a_guard(a);
+  FPL1ReadOnlyGuard<T> b_guard(b == a ? a_guard.matrix_ : b);
+  a = a_guard.matrix_;
+  b = b_guard.matrix_;
   RkMatrix<T> *rk = NULL;
   // Matrices range compatibility
   if((transA == 'N') && (transB == 'N'))
@@ -2188,9 +2167,16 @@ template<typename T>
 FullMatrix<T>* HMatrix<T>::multiplyFullMatrix(char transA, char transB,
                                               const HMatrix<T>* a,
                                               const HMatrix<T>* b) {
+
+  assert(a->GetL1Position() == kAboveL1 || !a->isFPcompressed());
+  assert(b->GetL1Position() == kAboveL1 || !b->isFPcompressed());
   // At least one full matrix, and not RkMatrix.
   assert(a->isFullMatrix() || b->isFullMatrix());
   assert(!(a->isRkMatrix() || b->isRkMatrix()));
+  FPL1ReadOnlyGuard<T> a_guard(a);
+  FPL1ReadOnlyGuard<T> b_guard(b == a ? a_guard.matrix_ : b);
+  a = a_guard.matrix_;
+  b = b_guard.matrix_;
   FullMatrix<T> *result = NULL;
   // The cases are:
   //  - A H, B F
@@ -2224,7 +2210,11 @@ void HMatrix<T>::multiplyWithDiag(const HMatrix<T>* d, Side side, bool inverse) 
   if (isVoid()) return;
 
   this->FPdecompressL1();
-  d->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> d_guard(d);
+  if (d_guard.ownsCopy) {
+    this->multiplyWithDiag(d_guard.matrix_, side, inverse);
+    return;
+  }
 
   // The symmetric matrix must be taken into account: lower or upper
   if (!this->isLeaf()) {
@@ -2238,7 +2228,6 @@ void HMatrix<T>::multiplyWithDiag(const HMatrix<T>* d, Side side, bool inverse) 
             get(i,j)->multiplyWithDiag(d, side, inverse);
           }
       this->FPcompressL1();
-      d->FPcompressL1();
       return;
     }
 
@@ -2267,7 +2256,6 @@ void HMatrix<T>::multiplyWithDiag(const HMatrix<T>* d, Side side, bool inverse) 
     // this is a null matrix (either full of Rk) so nothing to do
   }
   this->FPcompressL1();
-  d->FPcompressL1();
 }
 
 template<typename T> void HMatrix<T>::transposeMeta(bool temporaryOnly) {
@@ -2343,20 +2331,24 @@ void HMatrix<T>::copyAndTranspose(const HMatrix<T>* o) {
 
   if (this->isLeaf()) {
     bool was_fp_compressed = o->isFPcompressed();
-    if(was_fp_compressed)
-    {
-      // Cannot copy the data in their compressed form because composyx does not allows it yet.
-      const_cast<HMatrix<T>*>(o)->FPdecompress();
-    }
 
     if (o->isRkMatrix()) {
       assert(!isFullMatrix());
       if (rk()) {
         delete rk();
       }
-      RkMatrix<T>* newRk = o->rk()->copy();
-      newRk->transpose();
-      rk(newRk);
+      if(!o->rk()) {
+        rk(NULL);
+      } else {
+        RkMatrix<T>* newRk = was_fp_compressed ? o->rk()->FPdecompressCopy() : o->rk()->copy();
+        if (was_fp_compressed && o->rk()->_compressors) {
+          o->fpProfile_.decompressionTimeTotal += o->rk()->_compressors->decompressionTime;
+          o->fpProfile_.nbDecompressions += 1;
+        }
+        newRk->transpose();
+        rk(newRk);
+
+      }
     } else {
       if (isFullMatrix()) {
         delete full();
@@ -2365,7 +2357,17 @@ void HMatrix<T>::copyAndTranspose(const HMatrix<T>* o) {
       if(oF == NULL) {
         full(NULL);
       } else {
-        full(oF->copyAndTranspose());
+        if(was_fp_compressed) {
+          FullMatrix<T>* newFull = oF->FPdecompressCopy();
+          if(oF->_compressor) {
+            o->fpProfile_.decompressionTimeTotal += oF->_compressor->decompressionTime;
+            o->fpProfile_.nbDecompressions += 1;
+          }
+          newFull->transpose();
+          full(newFull);
+        } else {
+          full(oF->copyAndTranspose());
+        }
         if (oF->diagonal) {
           if (!full()->diagonal) {
             full()->diagonal = new Vector<T>(oF->rows());
@@ -2377,10 +2379,7 @@ void HMatrix<T>::copyAndTranspose(const HMatrix<T>* o) {
     }
     if(was_fp_compressed)
     {
-      // Not optimal in term of performance, but we need to allow the copies of the compressors in composyx beforehand.
-      // Once it is allowed, the copy of compressed data is to be done in FullMatrix::copy() and RkMatrix::copy(), and these lines can be removed;
-      const_cast<HMatrix<T>*>(this)->FPcompress();
-      const_cast<HMatrix<T>*>(o)->FPcompress();    
+      this->FPcompress();
     }
   } else {
     for (int i=0 ; i<nrChildRow() ; i++)
@@ -2445,35 +2444,62 @@ void HMatrix<T>::copy(const HMatrix<T>* o) {
       return;
     }
 
-    bool was_fp_compressed = o->isFPcompressed();
-    if(was_fp_compressed)
+    if(this->isFPcompressed())
     {
-      // Cannot copy the data in their compressed form because composyx does not allows it yet.
-      const_cast<HMatrix<T>*>(o)->FPdecompress();
+      this->clear();
+    }
+
+    if(o->isNull())
+    {
+      this->clear();
+      if(o->isRkMatrix())
+      {
+        rk(NULL);
+      } else if (o->isAssembled())
+      {
+        full(NULL);
+      }
+      return;
     }
 
     // When the matrix was not allocated but only the structure
-    if (o->isFullMatrix() && isFullMatrix()) {
-      o->full()->copy(full());
-    } else if(o->isFullMatrix()) {
-      assert(!isAssembled() || isNull());
-      full(o->full()->copy());
-    } else if (o->isRkMatrix() && !rk()) {
-      rk(new RkMatrix<T>(NULL, o->rk()->rows, NULL, o->rk()->cols));
+    if (o->isFullMatrix()) {
+      if(o->full()->isFPcompressed()) {
+        FullMatrix<T>* dest = (isFullMatrix() && full()) ? full() : nullptr;
+        dest = o->full()->FPdecompressCopy(dest);
+        full(dest);
+        if(o->full()->_compressor)
+        {
+          o->fpProfile_.decompressionTimeTotal += o->full()->_compressor->decompressionTime;
+          o->fpProfile_.nbDecompressions += 1;
+        }
+        this->FPcompress();
+      } else if(isFullMatrix()) {
+        o->full()->copy(full());
+      } else {
+        assert(!isAssembled() || isNull());
+        full(o->full()->copy());
+      }
+    } else if (o->isRkMatrix()) {
+      if(o->rk()->isFPcompressed()) {
+        RkMatrix<T>* dest = (isRkMatrix() && rk()) ? rk() : new RkMatrix<T>(nullptr, rows(), nullptr, cols());
+        o->rk()->FPdecompressCopy(dest);
+        rk(dest);
+        if(o->rk()->_compressors){
+          o->fpProfile_.decompressionTimeTotal += o->rk()->_compressors->decompressionTime;
+          o->fpProfile_.nbDecompressions += 1;
+        }
+        this->FPcompress();
+      } else {
+        if (!rk()) {
+          rk(new RkMatrix<T>(NULL, rows(), NULL, cols()));
+        }
+        assert(isRkMatrix());
+        rk()->copy(o->rk());
+        rank_ = rk()->rank();
+      }
     }
-    assert((isRkMatrix() == o->isRkMatrix())
-           && (isFullMatrix() == o->isFullMatrix()));
-    if (o->isRkMatrix()) {
-      rk()->copy(o->rk());
-      rank_ = rk()->rank();
-    }
-    if(was_fp_compressed)
-    {
-      // Not optimal in term of performance, but we need to allow the copies of the compressors in composyx beforehand.
-      // Once it is allowed, the copy of compressed data is to be done in FullMatrix::copy() and RkMatrix::copy(), and these lines can be removed;
-      const_cast<HMatrix<T>*>(this)->FPcompress();
-      const_cast<HMatrix<T>*>(o)->FPcompress();    
-    }
+    assert((isRkMatrix() == o->isRkMatrix()) && (isFullMatrix() == o->isFullMatrix()));
   } else {
     assert(o->rank_==NONLEAF_BLOCK);
     rank_ = o->rank_;
@@ -2598,10 +2624,14 @@ void HMatrix<T>::inverse() {
 }
 
 template<typename T>
-void HMatrix<T>::solveLowerTriangularLeft(HMatrix<T>* b, Factorization algo, Diag diag, Uplo uplo, MainOp) const {
+void HMatrix<T>::solveLowerTriangularLeft(HMatrix<T>* b, Factorization algo, Diag diag, Uplo uplo, MainOp mainOp) const {
   DECLARE_CONTEXT;
   if (isVoid()) return;
-  this->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> ro(this);
+  if (ro.ownsCopy) {
+    ro.matrix_->solveLowerTriangularLeft(b, algo, diag, uplo, mainOp);
+    return;
+  }
   b->FPdecompressL1();
   // At first, the recursion one (simple case)
   if (!this->isLeaf() && !b->isLeaf()) {
@@ -2638,7 +2668,6 @@ void HMatrix<T>::solveLowerTriangularLeft(HMatrix<T>* b, Factorization algo, Dia
           delete bSubset;
     }
   }
-  this->FPcompressL1();
   b->FPcompressL1();
 }
 
@@ -2648,7 +2677,11 @@ void HMatrix<T>::solveLowerTriangularLeft(ScalarArray<T>* b, Factorization algo,
   assert(*rows() == *cols());
   assert(cols()->size() == b->rows);
   if (isVoid()) return;
-  this->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> ro(this, FPrecompress);
+  if (ro.ownsCopy) {
+    ro.matrix_->solveLowerTriangularLeft(b, algo, diag, uplo, FPrecompress);
+    return;
+  }
   if (this->isLeaf()) {
     assert(this->isFullMatrix());
     full()->solveLowerTriangularLeft(b, algo, diag, uplo);
@@ -2675,12 +2708,8 @@ void HMatrix<T>::solveLowerTriangularLeft(ScalarArray<T>* b, Factorization algo,
           u_ji->gemv(uplo == Uplo::LOWER ? 'N' : 'T', -1, &sub[j], 1, &sub[i]);
       }
       // Solve the i-th diagonal system
-      get(i, i)->solveLowerTriangularLeft(&sub[i], algo, diag, uplo);
+      get(i, i)->solveLowerTriangularLeft(&sub[i], algo, diag, uplo, FPrecompress);
     }
-  }
-  if(FPrecompress)
-  {
-    this->FPcompressL1();
   }
 }
 
@@ -2693,7 +2722,11 @@ template<typename T>
 void HMatrix<T>::solveUpperTriangularRight(HMatrix<T>* b, Factorization algo, Diag diag, Uplo uplo, bool FPrecompress) const {
   DECLARE_CONTEXT;
   if (rows()->size() == 0 || cols()->size() == 0) return;
-  this->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> ro(this);
+  if (ro.ownsCopy) {
+    ro.matrix_->solveUpperTriangularRight(b, algo, diag, uplo, FPrecompress);
+    return;
+  }
   b->FPdecompressL1();
   // The recursion one (simple case)
   if (!this->isLeaf() && !b->isLeaf()) {
@@ -2729,7 +2762,6 @@ void HMatrix<T>::solveUpperTriangularRight(HMatrix<T>* b, Factorization algo, Di
   }
   if(FPrecompress)
   {
-    this->FPcompressL1();
     b->FPcompressL1();
   }
 }
@@ -2740,7 +2772,11 @@ void HMatrix<T>::solveUpperTriangularRight(ScalarArray<T>* b, Factorization algo
   assert(*rows() == *cols());
   assert(rows()->size() == b->cols);
   if (isVoid()) return;
-  this->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> ro(this);
+  if (ro.ownsCopy) {
+    ro.matrix_->solveUpperTriangularRight(b, algo, diag, uplo);
+    return;
+  }
   if (this->isLeaf()) {
     assert(this->isFullMatrix());
     full()->solveUpperTriangularRight(b, algo, diag, uplo);
@@ -2770,7 +2806,6 @@ void HMatrix<T>::solveUpperTriangularRight(ScalarArray<T>* b, Factorization algo
       get(i, i)->solveUpperTriangularRight(&sub[i], algo, diag, uplo);
     }
   }
-  this->FPcompressL1();
 }
 
 template<typename T>
@@ -2782,10 +2817,14 @@ void HMatrix<T>::solveUpperTriangularRight(FullMatrix<T>* b, Factorization algo,
    Only called by luDecomposition
  */
 template<typename T>
-void HMatrix<T>::solveUpperTriangularLeft(HMatrix<T>* b, Factorization algo, Diag diag, Uplo uplo, MainOp) const {
+void HMatrix<T>::solveUpperTriangularLeft(HMatrix<T>* b, Factorization algo, Diag diag, Uplo uplo, MainOp mainOp) const {
   DECLARE_CONTEXT;
   if (rows()->size() == 0 || cols()->size() == 0) return;
-  this->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> ro(this);
+  if (ro.ownsCopy) {
+    ro.matrix_->solveUpperTriangularLeft(b, algo, diag, uplo, mainOp);
+    return;
+  }
   b->FPdecompressL1();
   // At first, the recursion one (simple case)
   if (!this->isLeaf() && !b->isLeaf()) {
@@ -2822,7 +2861,6 @@ void HMatrix<T>::solveUpperTriangularLeft(HMatrix<T>* b, Factorization algo, Dia
           delete bSubset;
     }
   }
-  this->FPcompressL1();
   b->FPcompressL1();
 }
 
@@ -2833,7 +2871,11 @@ void HMatrix<T>::solveUpperTriangularLeft(ScalarArray<T>* b, Factorization algo,
   assert(rows()->size() == b->rows || uplo == Uplo::UPPER);
   assert(cols()->size() == b->rows || uplo == Uplo::LOWER);
   if (rows()->size() == 0 || cols()->size() == 0) return;
-  this->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> ro(this, FPrecompress);
+  if (ro.ownsCopy) {
+    ro.matrix_->solveUpperTriangularLeft(b, algo, diag, uplo, FPrecompress);
+    return;
+  }
   if (this->isLeaf()) {
     full()->solveUpperTriangularLeft(b, algo, diag, uplo);
   } else {
@@ -2855,7 +2897,7 @@ void HMatrix<T>::solveUpperTriangularLeft(ScalarArray<T>* b, Factorization algo,
     }
     for (int i=nrChildRow()-1 ; i>=0 ; i--) {
       // Solve the i-th diagonal system
-      get(i, i)->solveUpperTriangularLeft(&sub[i], algo, diag, uplo);
+      get(i, i)->solveUpperTriangularLeft(&sub[i], algo, diag, uplo, FPrecompress);
       // Update sub[j] j<i with the contribution of the solutions just computed sub[i]
       for (int j=0 ; j<i ; j++) {
         const HMatrix<T>* u_ji = (uplo == Uplo::LOWER ? get(i, j) : get(j, i));
@@ -2863,10 +2905,6 @@ void HMatrix<T>::solveUpperTriangularLeft(ScalarArray<T>* b, Factorization algo,
           u_ji->gemv(uplo == Uplo::LOWER ? 'T' : 'N', -1, &sub[i], 1, &sub[j]);
       }
     }
-  }
-  if(FPrecompress)
-  {
-    this->FPcompressL1();
   }
 }
 
@@ -2879,22 +2917,29 @@ template<typename T> void HMatrix<T>::lltDecomposition(hmat_progress_t * progres
 
     assertLower(this);
     if (isVoid()) {
-        // nothing to do
-    } else if(this->isLeaf()) {
+        isTriLower = true;
+        isLower = false;
+        return;
+    }
+    bool shouldCompress = !this->father || (this->GetL1Position() == kOnL1 && this->isFPcompressed());
+    if(this->isLeaf()) {
         this->FPdecompressL1();
         full()->lltDecomposition();
         if(progress != NULL) {
             progress->current= rows()->offset() + rows()->size();
             progress->update(progress);
         }
-        this->FPcompressL1();
+        if (shouldCompress)
+        {
+          this->FPcompressL1();
+        }
     } else {
         HMAT_ASSERT(isLower);
-        if(!this->father) {
-          this->FPdecompressL1(); //only if the root of the tree, else it is done within recursiveLltDecomposition
+        if(shouldCompress) {
+          this->FPdecompressL1();
         }
         this->recursiveLltDecomposition(progress);
-        if(!this->father) {
+        if(shouldCompress) {
           this->FPcompressL1();
         }
     }
@@ -2905,8 +2950,9 @@ template<typename T> void HMatrix<T>::lltDecomposition(hmat_progress_t * progres
 template<typename T>
 void HMatrix<T>::luDecomposition(hmat_progress_t * progress) {
   DECLARE_CONTEXT;
-  this->FPdecompressL1();
   if (rows()->size() == 0 || cols()->size() == 0) return;
+  bool shouldCompress = !this->father || (this->GetL1Position() == kOnL1 && this->isFPcompressed());
+  this->FPdecompressL1();
   if (this->isLeaf()) {
     assert(isFullMatrix());
     full()->luDecomposition();
@@ -2918,14 +2964,16 @@ void HMatrix<T>::luDecomposition(hmat_progress_t * progress) {
   } else {
     this->recursiveLuDecomposition(progress);
   }
-  this->FPcompressL1();
+  if(shouldCompress) {
+    this->FPcompressL1();
+  }
 }
 
 template<typename T>
 void HMatrix<T>::mdntProduct(const HMatrix<T>* m, const HMatrix<T>* d, const HMatrix<T>* n) {
   DECLARE_CONTEXT;
 
-  HMatrix<T>* x = m->copy();
+  HMatrix<T>* x = m->FPdecompressCopy();
   x->multiplyWithDiag(d); // x=M.D
   this->gemm('N', 'T', -1, x, n, 1); // this -= M.D.tN
   delete x;
@@ -2947,29 +2995,31 @@ void HMatrix<T>::mdmtProduct(const HMatrix<T>* m, const HMatrix<T>* d) {
   assert(*this->rows() == *m->rows());
 
   this->FPdecompressL1();
-  d->FPdecompressL1();
-  m->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> d_guard(d);
+  FPL1ReadOnlyGuard<T> m_guard(m == d ? d_guard.matrix_ : m);
+  if (d_guard.ownsCopy || m_guard.ownsCopy) {
+    this->mdmtProduct(m_guard.matrix_, d_guard.matrix_);
+    return;
+  }
 
   if(!this->isLeaf()) {
     if (!m->isLeaf()) {
       this->recursiveMdmtProduct(m, d);
     } else if (m->isRkMatrix() && !m->isNull()) {
-      HMatrix<T>* m_copy = m->copy();
+      HMatrix<T>* m_copy = m->FPdecompressCopy();
 
       assert(*m->cols() == *d->rows());
       assert(*m_copy->rk()->cols == *d->rows());
       m_copy->multiplyWithDiag(d); // right multiplication by D
-      m_copy->FPdecompressL1();
       RkMatrix<T>* rkMat = RkMatrix<T>::multiplyRkRk('N', 'T', m_copy->rk(), m->rk(), m->lowRankEpsilon());
       delete m_copy;
 
       this->axpy(-1, rkMat);
       delete rkMat;
     } else if(m->isFullMatrix()){
-      HMatrix<T>* copy_m = m->copy();
+      HMatrix<T>* copy_m = m->FPdecompressCopy();
       HMAT_ASSERT(copy_m);
       copy_m->multiplyWithDiag(d); // right multiplication by D
-      copy_m->FPdecompressL1();
 
       FullMatrix<T>* fullMat = HMatrix<T>::multiplyFullMatrix('N', 'T', copy_m, m);
       HMAT_ASSERT(fullMat);
@@ -2993,9 +3043,8 @@ void HMatrix<T>::mdmtProduct(const HMatrix<T>* m, const HMatrix<T>* d) {
       // 4) fullMat <- evaluation as a FullMatrix of the product rkMat = (A*(D*B)^T) * (A*B^T)^T
       // 5) this <- this - fullMat
       if (!m->isNull()) {
-        HMatrix<T>* m_copy = m->copy();
+        HMatrix<T>* m_copy = m->FPdecompressCopy();
         m_copy->multiplyWithDiag(d);
-        m_copy->FPdecompressL1();
 
         RkMatrix<T>* rkMat = RkMatrix<T>::multiplyRkRk('N', 'T', m_copy->rk(), m->rk(), m->lowRankEpsilon());
         FullMatrix<T>* fullMat = rkMat->eval();
@@ -3036,8 +3085,6 @@ void HMatrix<T>::mdmtProduct(const HMatrix<T>* m, const HMatrix<T>* d) {
     }
   }
   this->FPcompressL1();
-  d->FPcompressL1();
-  m->FPcompressL1();
 }
 
 template<typename T> void assertLdlt(const HMatrix<T> * me) {
@@ -3097,14 +3144,17 @@ template<typename T>
 void HMatrix<T>::ldltDecomposition(hmat_progress_t * progress) {
   DECLARE_CONTEXT;
   assertLower(this);
+  if (isVoid()) {
+    isTriLower = true;
+    isLower = false;
+    return;
+  } 
+  bool shouldCompress = (!this->father || (this->GetL1Position() == kOnL1 && this->isFPcompressed()));
   this->FPdecompressL1();
 
-  if (isVoid()) {
-    // nothing to do
-  } else if (this->isLeaf()) {
+  if (this->isLeaf()) {
     //The basic case of the recursion is necessarily a full matrix leaf
     //since the recursion is done with *rows() == *cols().
-
     assert(isFullMatrix());
     full()->ldltDecomposition();
     if(progress != NULL) {
@@ -3117,7 +3167,9 @@ void HMatrix<T>::ldltDecomposition(hmat_progress_t * progress) {
   }
   isTriLower = true;
   isLower = false;
-  this->FPcompressL1();
+  if(shouldCompress) {
+    this->FPcompressL1();
+  }
 }
 
 template<typename T>
@@ -3251,6 +3303,18 @@ template<typename T>
 void HMatrix<T>::extractDiagonal(T* diag, int components) const {
   DECLARE_CONTEXT;
   if (rows()->size() == 0 || cols()->size() == 0) return;
+
+  // Fast path for LDLt: the diagonal vector is stored uncompressed, skip FPL1ReadOnlyGuard
+  if(this->isLeaf() && isFullMatrix() && full()->diagonal && components == 1) {
+    memcpy(diag, full()->diagonal->const_ptr(), full()->rows() * sizeof(T));
+    return;
+  }
+
+  FPL1ReadOnlyGuard<T> ro(this);
+  if (ro.ownsCopy) {
+    ro.matrix_->extractDiagonal(diag, components);
+    return;
+  }
   if(this->isLeaf()) {
     assert(isFullMatrix());
     if(full()->diagonal && components == 1) {
@@ -3275,17 +3339,18 @@ void HMatrix<T>::extractDiagonal(T* diag, int components) const {
 }
 
 template<typename T> typename Types<T>::dp HMatrix<T>::logdet() const {
-  this->FPdecompressL1();
+  FPL1ReadOnlyGuard<T> ro(this);
+  if(ro.ownsCopy) {
+    return ro.matrix_->logdet();
+  }
   if(this->isLeaf()) {
     HMAT_ASSERT(this->isFullMatrix() && (this->isTriLower || this->isTriUpper));
-    this->FPcompressL1();
     return std::log(this->full()->data.diagonalProduct());
   } else {
-    T r = 0;
+    typename Types<T>::dp r = 0;
     for (int i=0 ; i<nrChildRow() ; i++) {
       r += get(i,i)->logdet();
     }
-    this->FPcompressL1();
     return r;
   }
 }
@@ -3534,10 +3599,11 @@ HMatrix<T>::HMatrix(const ClusterTree * rows, const ClusterTree * cols,
                     std::vector<HMatrix*> & _children):
     Tree<HMatrix<T> >(NULL, 0), rows_(rows), cols_(cols),
     rk_(NULL), rank_(UNINITIALIZED_BLOCK),
-    approximateRank_(UNINITIALIZED_BLOCK), isUpper(false), isLower(false),
+    approximateRank_(UNINITIALIZED_BLOCK), isUpper(false), isLower(false), isTriUpper(false), isTriLower(false),
     keepSameRows(false), keepSameCols(false), temporary_(true), ownRowsClusterTree_(false),
     ownColsClusterTree_(false), localSettings(_children[0]->localSettings.global,_children[0]->localSettings.FPSettings, -1.0) {
     this->children = _children;
+    this->updateL1Position();
 }
 
 template<typename T> void HMatrix<T>::rank(int rank) {

@@ -66,9 +66,9 @@ enum L1Position {kUndefinedL1Position, kOnL1, kAboveL1, kBelowL1};
 enum DefaultRank {UNINITIALIZED_BLOCK = -3, NONLEAF_BLOCK = -2, FULL_BLOCK = -1};
 
 struct FPCompressionProfile {
-  float lastRatio;
-  float compressionTimeTotal;
-  float decompressionTimeTotal;
+  double lastRatio;
+  double compressionTimeTotal;
+  double decompressionTimeTotal;
   int nbCompressions;
   int nbDecompressions;
 
@@ -83,8 +83,13 @@ struct MatrixSettings {
 struct LocalSettings {
     const MatrixSettings * global;
     hmat_fp_settings_t * FPSettings;
-    LocalSettings(const MatrixSettings * s, double epsilon): global(s), epsilon_(epsilon) {hmat_fp_settings_t fps = DEFAULT_FP_SETTINGS; FPSettings = &fps;}
-    LocalSettings(const MatrixSettings * s, hmat_fp_settings_t * FPs, double epsilon): global(s), FPSettings(FPs), epsilon_(epsilon) {}
+
+    static hmat_fp_settings_t* defaultFPSettings() {
+      static hmat_fp_settings_t default_FPs = DEFAULT_FP_SETTINGS;
+      return &default_FPs;
+    }
+    LocalSettings(const MatrixSettings * s, double epsilon): global(s), FPSettings(defaultFPSettings()), epsilon_(epsilon) {}
+    LocalSettings(const MatrixSettings * s, hmat_fp_settings_t * FPs, double epsilon): global(s), FPSettings(FPs ? FPs : defaultFPSettings()), epsilon_(epsilon) {}
     /// epsilon used for SVD truncations
     double epsilon_;
 };
@@ -96,13 +101,13 @@ struct HMatProfile
   std::map<size_t, int> n_full_blocs;
 
   //Compression ratio for the last FP compression
-  std::map<size_t, std::vector<float>> full_comp_ratios;
+  std::map<size_t, std::vector<double>> full_comp_ratios;
 
   //Total time spent in compressing full blocs
-  std::map<size_t, std::vector<float>> full_comp_times;
+  std::map<size_t, std::vector<double>> full_comp_times;
 
   //Total time spent in decompressing full blocs
-  std::map<size_t, std::vector<float>> full_decomp_times;
+  std::map<size_t, std::vector<double>> full_decomp_times;
 
   //Number of compressions of full blocs of size 'size'
   std::map<size_t, std::vector<int>> full_comp_nb;
@@ -115,14 +120,14 @@ struct HMatProfile
   //std::map<std::pair<int, int>, int> n_rk_blocs;
 
   //rk_comp_ratios[_rank][_size] contains the list of the compression ratios of rk blocs of rank=_rank and size=_size
-  std::map<size_t, std::map<size_t, std::vector<float>>> rk_comp_ratios;
+  std::map<size_t, std::map<size_t, std::vector<double>>> rk_comp_ratios;
 
 
   //Total time spent in compressing rk blocs
-  std::map<size_t, std::map<size_t, std::vector<float>>> rk_comp_times;
+  std::map<size_t, std::map<size_t, std::vector<double>>> rk_comp_times;
 
   //Total time spent in decompressing rk blocs
-  std::map<size_t, std::map<size_t, std::vector<float>>> rk_decomp_times;
+  std::map<size_t, std::map<size_t, std::vector<double>>> rk_decomp_times;
 
 
   //Number of compressions of full blocs of size 'size' and rank 'rank'
@@ -151,29 +156,29 @@ struct HMatProfile
 
 
   //Compression ratios of non diag rk leaves
-  std::map<size_t, std::vector<float>> non_diag_rk_ratios;
+  std::map<size_t, std::vector<double>> non_diag_rk_ratios;
 
   //Compression ratios of non diag full leaves
-  std::map<size_t, std::vector<float>> non_diag_full_ratios;
+  std::map<size_t, std::vector<double>> non_diag_full_ratios;
 
   //Compression ratios of diag rk leaves
-  std::map<size_t, std::vector<float>> diag_rk_ratios;
+  std::map<size_t, std::vector<double>> diag_rk_ratios;
 
   //Compression ratios of diag full leaves
-  std::map<size_t, std::vector<float>> diag_full_ratios;
+  std::map<size_t, std::vector<double>> diag_full_ratios;
 
 
   //Time overheads of non diag rk leaves
-  std::map<size_t, std::vector<float>> non_diag_rk_overheads;
+  std::map<size_t, std::vector<double>> non_diag_rk_overheads;
 
   //Time overheads of non diag full leaves
-  std::map<size_t, std::vector<float>> non_diag_full_overheads;
+  std::map<size_t, std::vector<double>> non_diag_full_overheads;
 
   //Time overheads of diag rk leaves
-  std::map<size_t, std::vector<float>> diag_rk_overheads;
+  std::map<size_t, std::vector<double>> diag_rk_overheads;
 
   //Time overheads of diag full leaves
-  std::map<size_t, std::vector<float>> diag_full_overheads;
+  std::map<size_t, std::vector<double>> diag_full_overheads;
 
   /**
    * Dump FP compression related infographics into a JSON file.
@@ -527,8 +532,9 @@ public:
   /** This *= alpha
 
       \param alpha scaling factor
+      \param FPrecompress whether to reapply FP compression on the matrix after scaling
    */
-  void scale(T alpha);
+  void scale(T alpha, bool FPrecompress = true);
   /** Compute y <- alpha * op(this) * x + beta * y if side is Side::LEFT or
               y <- alpha * x * op(this) + beta * y if side is Side::RIGHT
 
@@ -984,7 +990,7 @@ public:
    * Apply FP compression to the HMatrix only if at L1 Level
    */
   inline void FPcompressL1() const {
-    if(!(localSettings.FPSettings->compressFull || localSettings.FPSettings->compressRk))
+    if(!isFPCompressible_ || !localSettings.FPSettings || !(localSettings.FPSettings->compressFull || localSettings.FPSettings->compressRk))
     {
       return;
     }
@@ -1004,7 +1010,10 @@ public:
    */
   inline void FPdecompressL1() const
   {
-    
+    if(!isFPCompressible_ || !localSettings.FPSettings)
+    {
+      return;
+    }
     if(this->GetL1Position() == kOnL1)
     {
       this->FPdecompress();
@@ -1013,7 +1022,7 @@ public:
 
 
   /** Decompress the Hmatrix into another Matrix */
-  HMatrix<T>* FPdecompressCopy(HMatrix<T>* result = NULL, bool isRootTree = true) ;
+  HMatrix<T>* FPdecompressCopy(HMatrix<T>* result = NULL, bool isRootTree = true) const;
 
   /**
    * Return true iif the HMatrix is a Leaf and is currently FP compressed or one of its subtrees has at least one FP compressed leaf
@@ -1034,6 +1043,24 @@ public:
   inline void SetL1Position(L1Position p) 
   {
     this->L1position = p;
+  }
+
+  /**
+   * Update the L1 position without recursion, on this node only
+   */
+  inline void updateL1Position() {
+    if (!localSettings.FPSettings) {
+      this->L1position = kUndefinedL1Position;
+      return;
+    }
+    if (this->depth == localSettings.FPSettings->L1depth ||
+        (this->isLeaf() && this->depth < localSettings.FPSettings->L1depth)) {
+      this->L1position = kOnL1;
+    } else if (this->depth > localSettings.FPSettings->L1depth) {
+      this->L1position = kBelowL1;
+    } else {
+      this->L1position = kAboveL1;
+    }
   }
 
   /**
@@ -1114,6 +1141,40 @@ public:
     else
       convert << "uninitialized";
     return convert.str();
+  }
+};
+
+
+template <typename T>
+struct FPL1ReadOnlyGuard {
+  const HMatrix<T>* matrix_;
+  bool ownsCopy = false;
+  bool recompressInPlace = false;
+
+  explicit FPL1ReadOnlyGuard(const HMatrix<T>* m, bool allowRecompress = true) : matrix_(m) {
+    if (!m || !m->localSettings.FPSettings || !(m->localSettings.FPSettings->compressFull || m->localSettings.FPSettings->compressRk)) {
+      return;
+    }
+    if (m->GetL1Position() == kOnL1 && m->isFPcompressed()) {
+      if (m->localSettings.FPSettings->decompressCopy) {
+        matrix_ = m->FPdecompressCopy();
+        ownsCopy = true;
+      } else {
+        m->FPdecompress();
+        recompressInPlace = allowRecompress;
+      }
+    }
+  }
+
+  FPL1ReadOnlyGuard(const FPL1ReadOnlyGuard&) = delete;
+  FPL1ReadOnlyGuard& operator=(const FPL1ReadOnlyGuard&) = delete;
+
+  ~FPL1ReadOnlyGuard() {
+    if (ownsCopy) {
+      delete matrix_;
+    } else if (recompressInPlace) {
+      matrix_->FPcompressL1();
+    }
   }
 };
 

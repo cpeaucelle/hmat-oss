@@ -527,7 +527,7 @@ public:
 
   void info(hmat_info_t &);
 
-  void profile(HMatProfile &);
+  void profile(HMatProfile &) const;
 
   /** This *= alpha
 
@@ -979,7 +979,7 @@ public:
   /**
    * Compute the FPcompression ratio of the H-Matrix and store the result in the parameter
    */
-  void FPratio(hmat_FPCompressionRatio_t &);
+  void FPratio(hmat_FPCompressionRatio_t &) const;
 
   /**
    * Apply FP compression to the HMatrix
@@ -1071,14 +1071,16 @@ public:
   /**
    * Set the FP compression settings of the HMatrix.
    */
-  void SetFPCompressionSettings(hmat_fp_settings_t* settings);
+  void SetFPCompressionSettings(hmat_fp_settings_t* settings, bool forceBelowL1 = false);
 
-  bool isFPCompressible() const { return isFPCompressible_; }
+  inline bool isFPCompressible() const { return isFPCompressible_; }
 
   /**
    * setFPCompressible(false) will tag this matrix as not eligible for FP compression
    */
   void setFPCompressible(bool c);
+
+  void apply_on_leaf(const LeafProcedure<HMatrix<T>>& proc);
 
   /**
    * Tag a not leaf block as assembled.
@@ -1152,7 +1154,7 @@ struct FPL1ReadOnlyGuard {
   bool recompressInPlace = false;
 
   explicit FPL1ReadOnlyGuard(const HMatrix<T>* m, bool allowRecompress = true) : matrix_(m) {
-    if (!m || !m->localSettings.FPSettings || !(m->localSettings.FPSettings->compressFull || m->localSettings.FPSettings->compressRk)) {
+    if (!m ||!m->isFPCompressible() || !m->localSettings.FPSettings || !(m->localSettings.FPSettings->compressFull || m->localSettings.FPSettings->compressRk)) {
       return;
     }
     if (m->GetL1Position() == kOnL1 && m->isFPcompressed()) {

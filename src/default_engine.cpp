@@ -283,7 +283,7 @@ void DefaultEngine<T>::dump_profile(const std::string& prefix) const
 
   profile.dump(prefix);
 
-  profile.dump_depth("depth_profile");
+  profile.dump_depth(prefix + "_depth");
 }
 
 template <typename T> void DefaultEngine<T>::ratio(hmat_FPCompressionRatio_t &r) const
@@ -310,6 +310,11 @@ hmat_fp_settings_t DefaultEngine<T>::GetFPCompressionSettings() {
 
 template <typename T>
 void DefaultEngine<T>::SetFPCompressionSettings(hmat_fp_settings_t* settings) {
+  if(!this->hmat) return;
+
+  if(!settings) {
+    settings = LocalSettings::defaultFPSettings();
+  }
   this->hmat->SetFPCompressionSettings(settings);
 };
   

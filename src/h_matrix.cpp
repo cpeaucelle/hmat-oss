@@ -249,8 +249,8 @@ template<typename T> HMatrix<T> * HMatrix<T>::internalCopy(bool temporary, bool 
     r->cols_ = cols_;
     r->temporary_ = temporary;
     r->depth = this->depth;
-    r->L1position = this->L1position;
-    r->isFPCompressible_ = this->isFPCompressible_;
+    r->L1position =  temporary ? kBelowL1 : this->L1position;
+    r->isFPCompressible_ = temporary ? false : this->isFPCompressible_;
     r->localSettings.epsilon_ = localSettings.epsilon_;
     if(withRowChild || withColChild) {
         // Here, we come from HMatrixHandle<T>::createGemmTemporaryRk()
@@ -267,17 +267,25 @@ template<typename T> HMatrix<T> * HMatrix<T>::internalCopy(bool temporary, bool 
                 child->rows_ = withRowChild ? rows_->getChild(i) : rows_;
                 child->cols_ = withColChild ? cols_->getChild(j) : cols_;
                 child->depth = this->depth + 1;
-                child->isFPCompressible_ = this->isFPCompressible_;
+                child->isFPCompressible_ = temporary ? false : this->isFPCompressible_;
                 child->localSettings.epsilon_ = localSettings.epsilon_;
                 assert(child->rows_ != NULL);
                 assert(child->cols_ != NULL);
                 assert(child->localSettings.epsilon_ > 0);
                 child->rk(NULL);
                 r->insertChild(i, j, child);
-                child->updateL1Position();
+                if (temporary) {
+                  child->SetL1Position(kBelowL1);
+                } else {
+                  child->updateL1Position();
+                }
             }
         }
-        r->updateL1Position();
+        if(temporary) {
+          r->SetL1Position(kBelowL1);
+        } else {
+          r->updateL1Position();
+        }
     }
     return r;
 }
@@ -289,8 +297,8 @@ template<typename T> HMatrix<T>* HMatrix<T>::internalCopy(
     r->rows_ = rows;
     r->cols_ = cols;
     r->depth = this->depth; 
-    r->L1position = this->L1position; 
-    r->isFPCompressible_ = this->isFPCompressible_;
+    r->L1position = kBelowL1; 
+    r->isFPCompressible_ = false;
     r->localSettings.epsilon_ = localSettings.epsilon_;
     r->localSettings.FPSettings = localSettings.FPSettings;
     return r;
@@ -534,7 +542,7 @@ template<typename T> void HMatrix<T>::info(hmat_info_t & result) {
 }
 
 template <typename T>
-void HMatrix<T>::profile(HMatProfile & result)
+void HMatrix<T>::profile(HMatProfile & result) const
 {
   size_t r = rows()->size();
   size_t c = cols()->size();
@@ -642,6 +650,7 @@ void HMatrix<T>::eval(FullMatrix<T>* result, bool renumber) const {
   FPL1ReadOnlyGuard<T> ro(this);
   if (ro.ownsCopy) {
     ro.matrix_->eval(result, renumber);
+    return;
   }
 
   if (this->isLeaf()) {
@@ -837,6 +846,14 @@ bool HMatrix<T>::coarsen(double epsilon, HMatrix<T>* upper, bool force) {
     }
   }
   if (allRkLeaves) {
+    std::vector<HMatrix<T>*> decompressedChildren;
+    for (int i = 0; i < this->nrChild(); i++) {
+      HMatrix<T>* child = this->getChild(i);
+      if (child && child->rk() && child->rk()->isFPcompressed()) {
+        child->FPdecompress();
+        decompressedChildren.push_back(child);
+      }
+    }
     std::vector<T> alpha(this->nrChild(), 1);
     RkMatrix<T> * candidate = new RkMatrix<T>(NULL, rows(), NULL, cols());
     candidate->formattedAddParts(epsilon, &alpha[0], childrenArray.data(), this->nrChild());
@@ -864,6 +881,9 @@ bool HMatrix<T>::coarsen(double epsilon, HMatrix<T>* upper, bool force) {
       }
     } else {
       delete candidate;
+      for (HMatrix<T>* child : decompressedChildren) {
+        child->FPcompress();
+        }
     }
   }
 
@@ -1815,7 +1835,7 @@ template<typename T> bool HMatrix<T>::isRecursivelyNull() const {
 }
 
 template <typename T>
-void HMatrix<T>::FPratio(hmat_FPCompressionRatio_t &result)
+void HMatrix<T>::FPratio(hmat_FPCompressionRatio_t &result) const
 {
   size_t r = rows()->size();
   size_t c = cols()->size();
@@ -2055,20 +2075,23 @@ hmat_fp_settings_t HMatrix<T>::GetFPCompressionSettings() const {
 }
 
 template<typename T>
-void HMatrix<T>::SetFPCompressionSettings(hmat_fp_settings_t* settings){
-  
-  localSettings.FPSettings = settings;
+void HMatrix<T>::SetFPCompressionSettings(hmat_fp_settings_t* settings, bool forceBelowL1) {
+  localSettings.FPSettings = settings ? settings : LocalSettings::defaultFPSettings();
 
-  this->updateL1Position();
+  if (forceBelowL1) {
+    this->L1position = kBelowL1;
+  } else {
+    this->updateL1Position();
+  }
 
   if (this->isLeaf()) {
     return;
   }
 
   for (int i = 0; i < nrChildRow(); i++) {
-    for(int j = 0; j < nrChildCol(); j++) {
-      if(get(i,j)) {
-        get(i,j)->SetFPCompressionSettings(settings);
+    for (int j = 0; j < nrChildCol(); j++) {
+      if (get(i, j)) {
+        get(i, j)->SetFPCompressionSettings(localSettings.FPSettings, forceBelowL1);
       }
     }
   }
@@ -2083,6 +2106,21 @@ void HMatrix<T>::setFPCompressible(bool c)
           if (this->getChild(i)) this->getChild(i)->setFPCompressible(c);
       }
   }
+}
+
+template<typename T>
+void HMatrix<T>::apply_on_leaf(const LeafProcedure<HMatrix<T>>& proc) {
+  this->FPdecompressL1();
+  if (this->isLeaf()) {
+    Tree<HMatrix<T>>::apply_on_leaf(proc);
+  } else {
+    for (int i = 0; i < this->nrChild(); i++) {
+      if (this->getChild(i)) {
+        this->getChild(i)->apply_on_leaf(proc);
+      }
+    }
+  }
+  this->FPcompressL1();
 }
 
 template<typename T>
@@ -2281,6 +2319,7 @@ template<typename T> void HMatrix<T>::transposeMeta(bool temporaryOnly) {
 }
 
 template <typename T> void HMatrix<T>::transposeData() {
+    this->FPdecompressL1();
     if (this->isLeaf()) {
         if (isRkMatrix() && rk()) {
             rk()->transpose();
@@ -2292,6 +2331,7 @@ template <typename T> void HMatrix<T>::transposeData() {
             if (this->getChild(i))
                 this->getChild(i)->transposeData();
     }
+    this->FPcompressL1();
 }
 
 template<typename T> void HMatrix<T>::transpose() {
@@ -2302,24 +2342,20 @@ template<typename T> void HMatrix<T>::transpose() {
 template<> void HMatrix<S_t>::conjugate() {}
 template<> void HMatrix<D_t>::conjugate() {}
 template<typename T> void HMatrix<T>::conjugate() {
-  std::vector<const HMatrix<T> *> stack;
-  stack.push_back(this);
-  while(!stack.empty()) {
-    const HMatrix<T> * m = stack.back();
-    stack.pop_back();
-    if(!m->isLeaf()) {
-      for(int i = 0; i < m->nrChild(); i++) {
-        if(m->getChild(i) != NULL)
-          stack.push_back(m->getChild(i));
-      }
-    } else if(m->isNull()) {
-      // nothing to do
-    } else if(m->isRkMatrix()) {
-      m->rk()->conjugate();
-    } else {
-      m->full()->conjugate();
+  this->FPdecompressL1();
+  if (!this->isLeaf()) {
+    for (int i = 0; i < this->nrChild(); i++) {
+      if (this->getChild(i) != NULL)
+        this->getChild(i)->conjugate();
     }
+  } else if (isNull()) {
+    // nothing to do
+  } else if (isRkMatrix()) {
+    rk()->conjugate();
+  } else {
+    full()->conjugate();
   }
+  this->FPcompressL1();
 }
 
 template<typename T>
@@ -2391,6 +2427,7 @@ void HMatrix<T>::copyAndTranspose(const HMatrix<T>* o) {
 
 template<typename T>
 void HMatrix<T>::truncate() {
+  this->FPdecompressL1();
   if (this->isLeaf()) {
     if (this->isRkMatrix()) {
       if (rk()) {
@@ -2406,6 +2443,7 @@ void HMatrix<T>::truncate() {
       }
     }
   }
+  this->FPcompressL1();
 }
 
 template<typename T>

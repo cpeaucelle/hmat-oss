@@ -58,7 +58,7 @@ struct FPAdaptiveCompressor{
     ~FPAdaptiveCompressor();
 
     FPAdaptiveCompressor* copy() {
-      FPAdaptiveCompressor* newComp = new FPAdaptiveCompressor();
+      FPAdaptiveCompressor* newComp = new FPAdaptiveCompressor(hmat_FPcompress_t::DEFAULT_COMPRESSOR, 0);
       newComp->nb_slices = nb_slices;
       newComp->n_rows_A = n_rows_A;
       newComp->n_rows_B = n_rows_B;

@@ -35,7 +35,7 @@ namespace hmat {
     HMatrix<T> *hmat;
 
     virtual void destroy() = 0;
-    IEngine(): progress_(NULL) {}
+    IEngine(): hmat(NULL), progress_(NULL) {}
     virtual ~IEngine(){}
 
     virtual IEngine<T>* clone() const = 0;

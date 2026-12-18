@@ -153,6 +153,10 @@ template<typename T> void RkMatrix<T>::clear() {
   delete b;
   a = NULL;
   b = NULL;
+  if (_compressors) {
+    delete _compressors;
+    _compressors = nullptr;
+  }
 }
 
 template<typename T>
